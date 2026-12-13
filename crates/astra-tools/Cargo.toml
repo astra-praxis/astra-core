@@ -1,0 +1,46 @@
+[package]
+name = "astra-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Tool system for the astra agent runtime: AgentTool trait, registry, tool context and built-in filesystem/shell/network/document/skill tools"
+
+[dependencies]
+astra-error.workspace = true
+astra-events.workspace = true
+astra-generation.workspace = true
+astra-model.workspace = true
+astra-permission.workspace = true
+astra-process.workspace = true
+astra-skill.workspace = true
+astra-task.workspace = true
+async-trait = "0.1"
+base64 = "0.22"
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "fs", "net"] }
+tokio-util = "0.7"
+regex = "1"
+glob = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+tracing = "0.1"
+url = "2"
+percent-encoding = "2"
+htmd = "0.5"
+
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+tree-sitter = "0.27.1"
+tree-sitter-javascript = "0.25.0"
+tree-sitter-typescript = "0.23.2"
+tree-sitter-rust = "0.24.2"
+tree-sitter-python = "0.25.0"
+tree-sitter-go = "0.25.0"
+tree-sitter-java = "0.23.5"
+tree-sitter-c = "0.24.2"
+tree-sitter-cpp = "0.23.4"
+tree-sitter-language = "0.1.9"
+streaming-iterator = "0.1.9"
+tree-sitter-c-sharp = "0.23.5"
+tree-sitter-md = "0.5.4"

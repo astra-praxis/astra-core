@@ -1,0 +1,42 @@
+[package]
+name = "astra-memory"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+keywords = ["agent", "memory", "ai"]
+categories = ["development-tools"]
+repository = "https://github.com/astra-praxis/astra-core"
+description = "User-owned, locally encrypted long-term AI memory for the Astra ecosystem: incremental session compression, provenance-tracked memories and relation-based recall"
+
+[dependencies]
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+# Structured diagnostics for best-effort paths (recall degrade); emission is
+# host-controlled via its subscriber.
+tracing = "0.1"
+
+# Payload encryption: master key → HKDF subkeys → XChaCha20-Poly1305.
+chacha20poly1305 = "0.10"
+hkdf = "0.12"
+hmac = "0.12"
+sha2 = "0.10"
+
+# Optional: encrypted SQLite persistence (feature = "sqlite").
+# Same single-crate policy as the core engine: it is a tool behind the
+# MemoryStore trait.
+rusqlite = { version = "0.32", optional = true, features = ["bundled"] }
+
+[features]
+sqlite = ["dep:rusqlite"]
+
+[dev-dependencies]
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "macros"] }
+
+# Diagnostic example reads the CME SQLite store directly; only builds with sqlite.
+[[example]]
+name = "dump_cme"
+required-features = ["sqlite"]

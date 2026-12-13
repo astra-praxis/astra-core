@@ -1,0 +1,9 @@
+[package]
+name = "astra-local"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Centralized bilingual copy pack (TextPack) for the astra agent runtime: English default with the historical Chinese locale preserved"
+
+[dependencies]

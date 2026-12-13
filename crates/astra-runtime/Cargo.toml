@@ -1,0 +1,30 @@
+[package]
+name = "astra-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Core runtime of the astra agent: agent loop (run), long-lived session (thread) and re-exports of the layer crates"
+
+[features]
+test-suite = []
+
+[dependencies]
+astra-error.workspace = true
+astra-events.workspace = true
+astra-model.workspace = true
+astra-permission.workspace = true
+astra-skill.workspace = true
+astra-task.workspace = true
+astra-tools.workspace = true
+async-trait = "0.1"
+futures = "0.3"
+uuid = { version = "1", features = ["v4"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "fs"] }
+tokio-util = "0.7"
+
+[dev-dependencies]
+tempfile = "3"

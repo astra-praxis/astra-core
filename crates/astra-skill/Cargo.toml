@@ -1,0 +1,12 @@
+[package]
+name = "astra-skill"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Skill capability package protocol for the astra agent runtime: SKILL.md main entry, optional skill.yaml manifest, loader and keyword resolver"
+
+[dependencies]
+astra-error.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9"

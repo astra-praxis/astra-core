@@ -1,0 +1,23 @@
+[package]
+name = "astra-task"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Unified async task runtime for Astra: bounded task lifecycle across backends (local/shell/mcp/generation)"
+
+[dependencies]
+astra-error.workspace = true
+astra-events.workspace = true
+astra-generation.workspace = true
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tokio = { version = "1", features = ["sync", "time"] }
+
+[dev-dependencies]
+astra-model.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

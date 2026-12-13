@@ -1,0 +1,21 @@
+/target
+
+# 运行时数据（agent 线程库 / 宿主设置），不入库
+/astra-serve-data/
+
+# E2E 验证的本地运行材料（配置 / 日志 / 任务 prompt），不入库
+/.e2e-run/
+
+# 本地环境与备份文件
+.env
+.env.*
+*.bak
+*.tmp
+
+# 本地发布工具包（开仓脚本 / 文案草稿），不入库
+/.release/
+
+# 模型权重与训练产物（体积大且不进开源仓库）
+checkpoints/
+*.onnx
+*.safetensors

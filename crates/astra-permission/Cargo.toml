@@ -1,0 +1,21 @@
+[package]
+name = "astra-permission"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Permission layer for the astra agent runtime: static policy decisions, host approval bridge and path containment"
+
+[dependencies]
+astra-error.workspace = true
+astra-events.workspace = true
+astra-local.workspace = true
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+glob = "0.3"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "macros"] }

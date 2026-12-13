@@ -1,0 +1,21 @@
+[package]
+name = "astra-model"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Model abstraction layer for the astra agent runtime: ModelBackend trait, chat messages, deltas, tool call types and OpenAI-compatible SSE adapter"
+
+[dependencies]
+astra-error.workspace = true
+async-trait = "0.1"
+thiserror = "1"
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+bytes = "1"
+tracing = "0.1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+
+base64 = "0.22"

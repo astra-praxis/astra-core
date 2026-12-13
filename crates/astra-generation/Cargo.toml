@@ -1,0 +1,27 @@
+[package]
+name = "astra-generation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Image and video generation protocol for the astra agent runtime: typed requests, generation outputs as asset references and the GenerationProvider trait (submit/status/result/cancel)"
+
+[dependencies]
+astra-error.workspace = true
+astra-model.workspace = true
+async-trait = "0.1"
+# base64 is a runtime need here: the OpenAI images adapter decodes b64_json
+# payloads (previously dev-only for tests).
+base64 = "0.22"
+# HTTP client for the OpenAI images adapter; same version and features as
+# astra-model / astra-tools use, so no new dependency is introduced.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
+tracing = "0.1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

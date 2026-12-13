@@ -1,0 +1,68 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            archive: astra-core-x86_64-linux-musl.tar.gz
+            packages: musl-tools
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: astra-core-aarch64-apple-darwin.tar.gz
+            packages: ""
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            archive: astra-core-x86_64-apple-darwin.tar.gz
+            packages: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Install build dependencies
+        if: matrix.packages != ''
+        run: sudo apt-get update && sudo apt-get install -y ${{ matrix.packages }}
+      - name: Build
+        run: cargo build --release -p astra-cli -p astra-daemon --target ${{ matrix.target }}
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/astra" dist/
+          cp "target/${{ matrix.target }}/release/astra-daemon" dist/
+          cp README.md docs/CONFIG.md docs/SELF_HOSTING.md dist/
+          tar -czf "${{ matrix.archive }}" -C dist .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.archive }}
+          path: ${{ matrix.archive }}
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*.tar.gz
+          generate_release_notes: true

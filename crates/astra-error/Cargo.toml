@@ -1,0 +1,10 @@
+[package]
+name = "astra-error"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Unified error type shared by the astra agent runtime crates"
+
+[dependencies]
+thiserror = "2"

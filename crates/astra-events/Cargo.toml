@@ -1,0 +1,11 @@
+[package]
+name = "astra-events"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Event protocol (Envelope/RunEvent) for the astra agent runtime - the single contract between runtime and hosts"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

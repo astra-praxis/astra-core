@@ -1,0 +1,19 @@
+[package]
+name = "astra-memory-provider"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+keywords = ["agent", "memory", "ai"]
+categories = ["development-tools"]
+repository = "https://github.com/astra-praxis/astra-core"
+description = "Thin adapter implementing astra-core's frozen MemoryProvider on top of the astra-memory engine"
+
+[dependencies]
+astra-core = { package = "astra-runtime", path = "../astra-runtime" }
+astra-error = { path = "../astra-error" }
+astra-memory = { path = "../astra-memory" }
+async-trait = "0.1"
+serde_json = "1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros"] }

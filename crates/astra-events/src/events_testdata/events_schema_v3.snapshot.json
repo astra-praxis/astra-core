@@ -1,0 +1,234 @@
+[
+  {
+    "schema_version": 3,
+    "event_id": "evt_run-1_1",
+    "timestamp": 1700000000000,
+    "session_id": "sess-1",
+    "run_id": "run-1",
+    "sequence": 1,
+    "type": "message_delta",
+    "text": "增量文本"
+  },
+  {
+    "schema_version": 3,
+    "event_id": "evt_run-1_2",
+    "timestamp": 1700000000000,
+    "session_id": "sess-1",
+    "run_id": "run-1",
+    "sequence": 2,
+    "type": "thinking_delta",
+    "text": "思考增量"
+  },
+  {
+    "schema_version": 3,
+    "event_id": "evt_run-1_3",
+    "timestamp": 1700000000000,
+    "session_id": "sess-1",
+    "run_id": "run-1",
+    "sequence": 3,
+    "type": "tool_call_args_delta",
+    "tool_call_id": "tc1",
+    "tool_name": "write_file",
+    "fragment": "{\"path\":"
+  },
+  {
+    "schema_version": 3,
+    "event_id": "evt_run-1_4",
+    "timestamp": 1700000000000,
+    "session_id": "sess-1",
+    "run_id": "run-1",
+    "sequence": 4,
+    "type": "status_changed",
+    "status": "analyzing"
+  },
+  {
+    "schema_version": 3,
+    "event_id": "evt_run-1_5",
+    "timestamp": 1700000000000,
+    "session_id": "sess-1",
+    "run_id": "run-1",
+    "sequence": 5,
+    "type": "plan_updated",
+    "plan": {
+      "steps": [
+        {
+          "id": "s1",
+          "title": "示例步骤",
+          "state": "in_progress"
+        }
+      ]
+    }
+  },
+  {
+    "schema_version": 3,
+    "event_id": "evt_run-1_6",
+    "timestamp": 1700000000000,
+    "session_id": "sess-1",
+    "run_id": "run-1",
+    "sequence": 6,
+    "type": "tool_call_started",
+    "tool_call_id": "tc1",
+    "tool_name": "write_file",
+    "args_summary": "path=a.txt",
+    "args": {
+      "path": "a.txt"
+    }
+  },
+  {
+    "schema_version": 3,
+    "event_id": "evt_run-1_7",
+    "timestamp": 1700000000000,
+    "session_id": "sess-1",
+    "run_id": "run-1",
+    "sequence": 7,
+    "type": "tool_call_completed",
+    "tool_call_id": "tc1",
+    "tool_name": "write_file",
+    "result_summary": "已写入 a.txt",
+    "artifacts": [
+      {
+        "id": "art_fix_1",
+        "kind": "file_change",
+        "location": "a.txt",
+        "metadata": {
+          "bytes": 128,
+          "mode": "create"
+        }
+      }
+    ]
+  },
+  {
+    "schema_version": 3,
+    "event_id": "evt_run-1_8",
+    "timestamp": 1700000000000,
+    "session_id": "sess-1",
+    "run_id": "run-1",
+    "sequence": 8,
+    "type": "tool_call_failed",
+    "tool_call_id": "tc1",
+    "tool_name": "read_file",
+    "error": "文件不存在"
+  },
+  {
+    "schema_version": 3,
+    "event_id": "evt_run-1_9",
+    "timestamp": 1700000000000,
+    "session_id": "sess-1",
+    "run_id": "run-1",
+    "sequence": 9,
+    "type": "permission_requested",
+    "tool_call_id": "tc1",
+    "tool_name": "write_file",
+    "summary": "写入 a.txt"
+  },
+  {
+    "schema_version": 3,
+    "event_id": "evt_run-1_10",
+    "timestamp": 1700000000000,
+    "session_id": "sess-1",
+    "run_id": "run-1",
+    "sequence": 10,
+    "type": "permission_decided",
+    "tool_call_id": "tc1",
+    "decision": "allow"
+  },
+  {
+    "schema_version": 3,
+    "event_id": "evt_run-1_11",
+    "timestamp": 1700000000000,
+    "session_id": "sess-1",
+    "run_id": "run-1",
+    "sequence": 11,
+    "type": "run_completed",
+    "final_text": "任务完成"
+  },
+  {
+    "schema_version": 3,
+    "event_id": "evt_run-1_12",
+    "timestamp": 1700000000000,
+    "session_id": "sess-1",
+    "run_id": "run-1",
+    "sequence": 12,
+    "type": "compaction_completed"
+  },
+  {
+    "schema_version": 3,
+    "event_id": "evt_run-1_13",
+    "timestamp": 1700000000000,
+    "session_id": "sess-1",
+    "run_id": "run-1",
+    "sequence": 13,
+    "type": "usage_updated",
+    "input_tokens": 1200,
+    "output_tokens": 340,
+    "total_tokens": 1540,
+    "max_tokens": 60000
+  },
+  {
+    "schema_version": 3,
+    "event_id": "evt_run-1_14",
+    "timestamp": 1700000000000,
+    "session_id": "sess-1",
+    "run_id": "run-1",
+    "sequence": 14,
+    "type": "checkpoint_created",
+    "checkpoint_id": "ckpt_1700000000_1",
+    "thread_id": "thr_1",
+    "kind": "manual",
+    "thread_seq": 12
+  },
+  {
+    "schema_version": 3,
+    "event_id": "evt_run-1_15",
+    "timestamp": 1700000000000,
+    "session_id": "sess-1",
+    "run_id": "run-1",
+    "sequence": 15,
+    "type": "checkpoint_restored",
+    "checkpoint_id": "ckpt_1700000000_1",
+    "thread_id": "thr_1"
+  },
+  {
+    "schema_version": 3,
+    "event_id": "evt_run-1_16",
+    "timestamp": 1700000000000,
+    "session_id": "sess-1",
+    "run_id": "run-1",
+    "sequence": 16,
+    "type": "run_failed",
+    "error": "网关超时"
+  },
+  {
+    "schema_version": 3,
+    "event_id": "evt_run-1_17",
+    "timestamp": 1700000000000,
+    "session_id": "sess-1",
+    "run_id": "run-1",
+    "sequence": 17,
+    "type": "run_cancelled"
+  },
+  {
+    "schema_version": 3,
+    "event_id": "evt_run-1_18",
+    "timestamp": 1700000000000,
+    "session_id": "sess-1",
+    "run_id": "run-1",
+    "sequence": 18,
+    "type": "task_created",
+    "task_id": "task_1",
+    "source": "shell",
+    "description": "cargo build --release"
+  },
+  {
+    "schema_version": 3,
+    "event_id": "evt_run-1_19",
+    "timestamp": 1700000000000,
+    "session_id": "sess-1",
+    "run_id": "run-1",
+    "sequence": 19,
+    "type": "task_status_changed",
+    "task_id": "task_1",
+    "status": "completed",
+    "done": true
+  }
+]

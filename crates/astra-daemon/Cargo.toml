@@ -1,0 +1,44 @@
+[package]
+name = "astra-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Headless HTTP/SSE/WS daemon: runs Astra sessions 24/7 on a Linux server and serves the existing mobile app"
+
+[[bin]]
+name = "astra-daemon"
+path = "src/main.rs"
+
+[dependencies]
+astra-config.workspace = true
+astra-error.workspace = true
+astra-events.workspace = true
+astra-model.workspace = true
+astra-permission.workspace = true
+astra-relay.workspace = true
+astra-runtime.workspace = true
+astra-store-sqlite.workspace = true
+astra-task.workspace = true
+astra-tools.workspace = true
+axum = { version = "0.7", default-features = false, features = ["json", "tokio", "http1", "query", "ws"] }
+futures-util = "0.3"
+percent-encoding = "2"
+qrcode = "0.14"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "fs", "io-util"] }
+tokio-util = "0.7"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+async-trait = "0.1"
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = "0.24"

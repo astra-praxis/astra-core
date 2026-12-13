@@ -1,0 +1,19 @@
+[package]
+name = "astra-workspace"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Workspace snapshot providers for the astra checkpoint runtime (Phase 11.4)"
+
+[dependencies]
+astra-runtime.workspace = true
+astra-error.workspace = true
+astra-process.workspace = true
+async-trait = "0.1"
+tokio = { version = "1", features = ["process", "fs", "io-util"] }
+tracing = "0.1"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
