@@ -571,7 +571,17 @@ mod tests {
     async fn shell_resolve_finds_sh_via_fixed_shell() {
         // Fixed shell: independent of the host's $SHELL.
         let resolved = shell_resolve_with("/bin/sh", "sh", false).await;
-        assert_eq!(resolved, Some("/bin/sh".to_owned()));
+        let path = resolved.expect("sh must resolve on unix hosts");
+        // usrmerge distros (Ubuntu 24.04+) answer `/usr/bin/sh` where `/bin/sh`
+        // is a symlink, so assert the binary rather than one literal path.
+        assert!(std::path::Path::new(&path).is_absolute(), "{path}");
+        assert_eq!(
+            std::path::Path::new(&path)
+                .file_name()
+                .and_then(|n| n.to_str()),
+            Some("sh")
+        );
+        assert!(std::path::Path::new(&path).exists(), "{path}");
     }
 
     #[tokio::test]
