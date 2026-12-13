@@ -4,6 +4,17 @@
 Node.js, no desktop session. It serves HTTP, SSE and the mobile WebSocket
 protocol, and can connect out through a relay so no inbound port is required.
 
+## 0. Or take the prebuilt binary
+
+Every release ships a static musl build (`astra-daemon` + `astra` CLI + the
+two docs):
+
+```sh
+curl -L -o astra.tgz \
+  https://github.com/astra-praxis/astra-core/releases/latest/download/astra-core-x86_64-linux-musl.tar.gz
+tar -xzf astra.tgz && sudo install -m 0755 ./astra-daemon /usr/local/bin/
+```
+
 ## 1. Build a static Linux binary
 
 ```sh
