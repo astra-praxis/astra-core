@@ -121,12 +121,21 @@ graph TD
 
 ## 两仓并排 clone
 
-桌面端通过 path 依赖使用本工作区，请并排克隆：
+## 被桌面端使用
 
-```text
-workplace/
-├── astra-core/   # 本仓库
-└── astra/        # Tauri 桌面端
+桌面端通过 Cargo 的 **git 依赖 + tag** 使用本工作区，不需要并排克隆：
+
+```toml
+agent-core = { package = "astra-agent", git = "https://github.com/astra-praxis/astra-core", tag = "v0.1.0" }
+```
+
+若需要同时修改内核与桌面端，用**不提交**的 `.cargo/config.toml` 把依赖指到本地目录
+（提交它会把 lockfile 变成 path 源）：
+
+```toml
+[patch."https://github.com/astra-praxis/astra-core"]
+astra-agent = { path = "../astra-core" }
+# …每个 crate 一条
 ```
 
 ## 开发门槛

@@ -142,14 +142,23 @@ graph TD
 - [docs/SELF_HOSTING.md](docs/SELF_HOSTING.md) — systemd / Docker on a VPS
 - [docs/SDK.md](docs/SDK.md) — full embedding guide
 
-## Cloning both repositories
+## Consuming this workspace
 
-The desktop app consumes this workspace through a path dependency. Clone them side by side:
+The desktop app depends on these crates through a Cargo **git dependency pinned
+to a tag**, so no sibling checkout is needed:
 
-```text
-workplace/
-├── astra-core/   # this repository
-└── astra/        # Tauri desktop app
+```toml
+agent-core = { package = "astra-agent", git = "https://github.com/astra-praxis/astra-core", tag = "v0.1.0" }
+```
+
+When hacking on the runtime and the app together, point Cargo at a local
+checkout with an uncommitted `.cargo/config.toml` (never commit it — it turns
+the lockfile into path sources):
+
+```toml
+[patch."https://github.com/astra-praxis/astra-core"]
+astra-agent = { path = "../astra-core" }
+# …one entry per crate
 ```
 
 ## Development gates
