@@ -547,7 +547,7 @@ fn python_version_dirs(root: &std::path::Path) -> Vec<std::path::PathBuf> {
                 .unwrap_or(false)
         })
         .collect();
-    versions.sort_by_key(|p| node_version_key(p));
+    versions.sort_by_key(|p| python_version_key(p));
     versions.reverse();
     let mut dirs = Vec::new();
     for dir in versions {
@@ -555,6 +555,22 @@ fn python_version_dirs(root: &std::path::Path) -> Vec<std::path::PathBuf> {
         dirs.push(dir);
     }
     dirs
+}
+
+/// Numeric sort key for a Windows Python directory name (`Python312` → 312,
+/// `Python39` → 39). Dots are ignored so `Python3.12`-style names work too.
+fn python_version_key(path: &std::path::Path) -> u64 {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let digits: String = name
+        .strip_prefix("Python")
+        .unwrap_or(&name)
+        .chars()
+        .filter(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse::<u64>().unwrap_or(0)
 }
 
 /// Version-manager shim dirs on Windows (replaces the unix list, whose
