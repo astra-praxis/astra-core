@@ -12,6 +12,19 @@ description = "Process runtime capability for the astra agent runtime: program r
 thiserror = "2"
 tokio = { version = "1", features = ["process", "time"] }
 tracing = "0.1"
+# Windows ANSI code-page fallback decoding (P0-2): pure Rust, no build script.
+encoding_rs = "0.8"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_Globalization",
+] }
 
 [dev-dependencies]
 tempfile = "3"

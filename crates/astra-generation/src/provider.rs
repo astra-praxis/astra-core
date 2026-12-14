@@ -155,6 +155,19 @@ pub trait GenerationProvider: Send + Sync {
     /// capabilities.
     fn descriptor(&self, model_id: &str) -> Option<ModelDescriptor>;
 
+    /// Default model id used when the caller omits `model_id` in a tool call
+    /// (host configured exactly one model). `None` = the caller must name a
+    /// model explicitly.
+    fn default_model(&self) -> Option<String> {
+        None
+    }
+
+    /// Model ids served by this adapter (used in validation errors so the
+    /// model can pick a valid one instead of guessing).
+    fn model_ids(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Submits a pre-validated request. Implementations may assume the
     /// request already passed [`GenerationRequest::try_new`], but should
     /// still validate provider extension parameters (`provider_params`)

@@ -380,6 +380,34 @@ fn resolve_size(image: &ImageParameters) -> Result<Option<String>, ValidationErr
     }
 }
 
+/// Cap for a provider HTTP response body: base64 images for up to 10 outputs
+/// can be large, but a misbehaving endpoint must not stream forever.
+const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Stream a response body with a hard byte ceiling.
+async fn read_body_capped(mut response: reqwest::Response, cap: usize) -> Result<Vec<u8>, String> {
+    if let Some(len) = response.content_length() {
+        if len as usize > cap {
+            return Err(format!(
+                "response body too large ({} MB > {} MB limit)",
+                len / 1024 / 1024,
+                cap / 1024 / 1024
+            ));
+        }
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+        if body.len() + chunk.len() > cap {
+            return Err(format!(
+                "response body exceeds {} MB limit",
+                cap / 1024 / 1024
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 #[async_trait]
 impl GenerationProvider for OpenAIImagesProvider {
     fn id(&self) -> &str {
@@ -390,6 +418,18 @@ impl GenerationProvider for OpenAIImagesProvider {
         self.models
             .get(model_id)
             .map(|model| model.descriptor.clone())
+    }
+
+    fn default_model(&self) -> Option<String> {
+        if self.models.len() == 1 {
+            self.models.keys().next().cloned()
+        } else {
+            None
+        }
+    }
+
+    fn model_ids(&self) -> Vec<String> {
+        self.models.keys().cloned().collect()
     }
 
     async fn submit(
@@ -481,7 +521,10 @@ impl GenerationProvider for OpenAIImagesProvider {
 
         let status = response.status();
         if !status.is_success() {
-            let body_text = response.text().await.unwrap_or_default();
+            let body_bytes = read_body_capped(response, 1024 * 1024)
+                .await
+                .unwrap_or_default();
+            let body_text = String::from_utf8_lossy(&body_bytes);
             let message = truncate(extract_error_message(&body_text));
             // Rate limits and outages are transient; other client errors are
             // definitive rejections of a well-formed request.
@@ -492,15 +535,18 @@ impl GenerationProvider for OpenAIImagesProvider {
             };
         }
 
-        let body_text = response.text().await.map_err(|err| {
-            // The HTTP answer completed, so the generation succeeded
-            // server-side; a retry would be a second paid task.
-            GenerationError::ProviderRejected {
-                message: truncate(format!(
-                    "response body could not be read after a successful status: {err}"
-                )),
-            }
-        })?;
+        let body_bytes = read_body_capped(response, MAX_RESPONSE_BYTES)
+            .await
+            .map_err(|err| {
+                // The HTTP answer completed, so the generation succeeded
+                // server-side; a retry would be a second paid task.
+                GenerationError::ProviderRejected {
+                    message: truncate(format!(
+                        "response body could not be read after a successful status: {err}"
+                    )),
+                }
+            })?;
+        let body_text = String::from_utf8_lossy(&body_bytes);
         let payload: Value =
             serde_json::from_str(&body_text).map_err(|err| GenerationError::ProviderRejected {
                 message: truncate(format!("malformed success response: {err}")),

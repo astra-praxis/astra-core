@@ -97,7 +97,7 @@ impl AgentTool for WriteTool {
         ToolRisk::Medium
     }
     async fn call(&self, args: Value, _ctx: &ToolContext) -> astra_error::Result<ToolOutput> {
-        self.log.lock().unwrap().push(args.to_string());
+        self.log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(args.to_string());
         Ok(ToolOutput::from("wrote".to_string()))
     }
 }

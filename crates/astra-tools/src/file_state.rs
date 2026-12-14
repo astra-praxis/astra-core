@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use std::hash::Hasher;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, Weak};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::change_tracking::{ChangeKind, ChangeTracker};
@@ -40,6 +40,11 @@ pub enum StateCheck {
     Drift,
 }
 
+/// Shared text-file ceiling for tool I/O (16 MB): reads/edits/change
+/// verification refuse to buffer anything larger whole (streamed ranged
+/// reads remain available via `read_file` offset/limit).
+pub(crate) const MAX_TEXT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
 #[derive(Clone, Copy, Debug)]
 struct FileVersion {
     content_hash: u64,
@@ -51,8 +56,10 @@ struct FileVersion {
 pub struct FileStateCache {
     versions: RwLock<HashMap<PathBuf, FileVersion>>,
     /// One async mutex per path, created on demand; covers the whole
-    /// validate → mutate → write critical section of a tool call.
-    locks: RwLock<HashMap<PathBuf, Arc<AsyncMutex<()>>>>,
+    /// validate → mutate → write critical section of a tool call. Stored as
+    /// `Weak` so entries die with their last guard instead of leaking one
+    /// `PathBuf` + `Arc` per file ever touched in a long-running daemon.
+    locks: RwLock<HashMap<PathBuf, Weak<AsyncMutex<()>>>>,
     /// Optional run-level change tracker: when set, mutating tools report
     /// successful writes here (the ChangeSet behind the FileChanges card).
     tracker: RwLock<Option<Arc<ChangeTracker>>>,
@@ -71,23 +78,20 @@ impl FileStateCache {
             content_hash: hash_bytes(content),
         };
         self.versions
-            .write()
-            .expect("file state versions lock poisoned")
+            .write().unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(path.to_path_buf(), version);
     }
 
     pub fn is_registered(&self, path: &Path) -> bool {
         self.versions
-            .read()
-            .expect("file state versions lock poisoned")
+            .read().unwrap_or_else(|poisoned| poisoned.into_inner())
             .contains_key(path)
     }
 
     pub fn check(&self, path: &Path, current_content: &[u8]) -> StateCheck {
         let versions = self
             .versions
-            .read()
-            .expect("file state versions lock poisoned");
+            .read().unwrap_or_else(|poisoned| poisoned.into_inner());
         match versions.get(path) {
             None => StateCheck::Unregistered,
             Some(v) if v.content_hash == hash_bytes(current_content) => StateCheck::Consistent,
@@ -100,14 +104,12 @@ impl FileStateCache {
     pub fn set_change_tracker(&self, tracker: Arc<ChangeTracker>) {
         *self
             .tracker
-            .write()
-            .expect("file state tracker lock poisoned") = Some(tracker);
+            .write().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(tracker);
     }
 
     pub(crate) fn change_tracker(&self) -> Option<Arc<ChangeTracker>> {
         self.tracker
-            .read()
-            .expect("file state tracker lock poisoned")
+            .read().unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
     }
 
@@ -143,8 +145,7 @@ impl FileStateCache {
     /// Drop the baseline (e.g. the file was moved or deleted).
     pub fn remove(&self, path: &Path) {
         self.versions
-            .write()
-            .expect("file state versions lock poisoned")
+            .write().unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(path);
     }
 
@@ -154,12 +155,27 @@ impl FileStateCache {
     /// be held across the whole tool call without borrowing from the cache.
     pub async fn lock_path(&self, path: &Path) -> tokio::sync::OwnedMutexGuard<()> {
         let entry = {
-            let mut locks = self.locks.write().expect("file state locks lock poisoned");
-            locks
-                .entry(path.to_path_buf())
-                .or_insert_with(|| Arc::new(AsyncMutex::new(())))
-                .clone()
+            let mut locks = self
+                .locks
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Opportunistic prune bounds the table: stale weak entries are
+            // dropped once the map grows past a threshold, live entries stay.
+            if locks.len() > 512 {
+                locks.retain(|_, weak| weak.strong_count() > 0);
+            }
+            match locks.get(path).and_then(Weak::upgrade) {
+                Some(entry) => entry,
+                None => {
+                    let entry = Arc::new(AsyncMutex::new(()));
+                    locks.insert(path.to_path_buf(), Arc::downgrade(&entry));
+                    entry
+                }
+            }
         };
+        // `entry` is kept alive by the returned OwnedMutexGuard; the map only
+        // holds a weak reference (two callers racing on the same path still
+        // upgrade to the *same* Arc because map access is under one lock).
         entry.lock_owned().await
     }
 }
@@ -293,6 +309,47 @@ pub async fn atomic_write(target: &Path, content: &[u8]) -> std::io::Result<()> 
     }
 }
 
+/// Synchronous counterpart of [`atomic_write`] for synchronous callers
+/// (`ChangeTracker::restore`). Same semantics: temp file + rename, existing
+/// permissions preserved, symlinks written through.
+///
+/// Exists so restore never has to enter a Tokio runtime from a synchronous
+/// function (`Handle::block_on` blocks a worker thread and panics when nested
+/// inside an async context). Callers on a runtime should still prefer
+/// `spawn_blocking` because the file I/O blocks the current thread.
+pub(crate) fn atomic_write_sync(target: &Path, content: &[u8]) -> std::io::Result<()> {
+    let perms = std::fs::metadata(target).ok().map(|m| m.permissions());
+    let is_symlink = std::fs::symlink_metadata(target)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    if is_symlink {
+        return std::fs::write(target, content);
+    }
+    let name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let tmp = target.with_file_name(format!(
+        ".{name}.tmp-{}-{}",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(&tmp, content)?;
+    if let Some(p) = perms {
+        if let Err(e) = std::fs::set_permissions(&tmp, p) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
+    match std::fs::rename(&tmp, target) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,6 +419,27 @@ mod tests {
         drop(guard);
         assert_eq!(t1.await.unwrap(), 1);
         assert_eq!(t2.await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn lock_table_does_not_grow_without_bound() {
+        // Regression: the locks map kept one Arc per path ever touched, so a
+        // 7x24 daemon editing thousands of files leaked forever.
+        let cache = FileStateCache::new();
+        for i in 0..600 {
+            let guard = cache.lock_path(&key(&format!("many-{i}.txt"))).await;
+            drop(guard);
+        }
+        let len = cache.locks.read().unwrap_or_else(|poisoned| poisoned.into_inner()).len();
+        assert!(len <= 513, "stale lock entries must be pruned, got {len}");
+        // A held lock must never be pruned out from under its holder.
+        let held = cache.lock_path(&key("held.txt")).await;
+        for i in 0..600 {
+            let guard = cache.lock_path(&key(&format!("more-{i}.txt"))).await;
+            drop(guard);
+        }
+        assert!(cache.locks.read().unwrap_or_else(|poisoned| poisoned.into_inner()).contains_key(&key("held.txt")));
+        drop(held);
     }
 
     #[tokio::test]

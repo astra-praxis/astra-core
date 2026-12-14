@@ -99,7 +99,13 @@ struct Task {
     command: String,
     project_root: PathBuf,
     started_at: Instant,
-    child: Arc<Mutex<tokio::process::Child>>,
+    /// Signals the reaper task to terminate the direct child; the reaper owns
+    /// the `Child` and records the exit (no polling, no shared child lock).
+    kill_tx: tokio::sync::mpsc::UnboundedSender<()>,
+    /// Whole-tree handle: unix process group / windows Job Object. `None` when
+    /// attachment failed (Windows nested-job restriction) — `kill` then falls
+    /// back to the direct child.
+    group: Option<astra_process::ProcessGroup>,
     log: Arc<Mutex<LogBuffer>>,
     exit: Arc<Mutex<Option<ExitInfo>>>,
     /// Incremental read cursor for shell_status (absolute byte offset).
@@ -110,7 +116,7 @@ struct Task {
 
 impl Task {
     fn status_label(&self) -> &'static str {
-        if self.exit.lock().unwrap().is_some() {
+        if self.exit.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_some() {
             "exited"
         } else {
             "running"
@@ -173,7 +179,7 @@ impl ProcessManager {
     /// another scope (same not-found semantics, no existence leak).
     /// Module-private: exposes the private `Task` type.
     fn lookup(&self, id: u64) -> Option<Arc<Task>> {
-        let tasks = self.tasks.lock().unwrap();
+        let tasks = self.tasks.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let t = tasks.get(&id)?;
         self.visible(&t.scope).then(|| Arc::clone(t))
     }
@@ -181,7 +187,7 @@ impl ProcessManager {
     /// Scoped entries for listing (id → task), visibility-filtered.
     /// Module-private: exposes the private `Task` type.
     fn entries(&self) -> Vec<(u64, Arc<Task>)> {
-        let tasks = self.tasks.lock().unwrap();
+        let tasks = self.tasks.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         tasks
             .iter()
             .filter(|(_, t)| self.visible(&t.scope))
@@ -193,18 +199,18 @@ impl ProcessManager {
     /// Public for the astra-task `ShellTaskBackend` start path.
     pub fn spawn(&self, command: &str, root: &std::path::Path) -> Result<u64> {
         {
-            let mut tasks = self.tasks.lock().unwrap();
+            let mut tasks = self.tasks.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             // The cap bounds CONCURRENTLY ALIVE processes, not history: count
             // only tasks whose exit has not been observed yet. Exited entries
             // stay in the map (post-exit shell_status / exit-code queries),
             // but are evicted oldest-first to keep room for new spawns.
             let alive = tasks
                 .values()
-                .filter(|t| t.exit.lock().unwrap().is_none())
+                .filter(|t| t.exit.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_none())
                 .count();
             let mut exited: Vec<u64> = tasks
                 .iter()
-                .filter(|(_, t)| t.exit.lock().unwrap().is_some())
+                .filter(|(_, t)| t.exit.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_some())
                 .map(|(id, _)| *id)
                 .collect();
             exited.sort_unstable();
@@ -223,13 +229,9 @@ impl ProcessManager {
             }
         }
 
-        let shell = astra_process::resolve_sync(if cfg!(windows) { "cmd" } else { "sh" });
-        let mut cmd = tokio::process::Command::new(&shell.program);
-        if cfg!(windows) {
-            cmd.args(["/C", command]);
-        } else {
-            cmd.args(["-c", command]);
-        }
+        let shell = astra_process::agent_shell()
+            .map_err(|e| Error::tool("shell_background", e.to_string()))?;
+        let mut cmd = shell.command(command);
         // Enriched child PATH: see shell_tool.rs — GUI-launched hosts miss
         // version-manager / Homebrew dirs, so user commands inside the
         // background shell would otherwise not resolve.
@@ -248,6 +250,10 @@ impl ProcessManager {
         let mut child = cmd
             .spawn()
             .map_err(|e| Error::tool("shell_background", format!("failed to spawn: {e}")))?;
+        // Windows: Job Object with kill-on-close, so cancelling the task or
+        // exiting the app takes the whole tree down (P0-3). On unix this is
+        // the process-group handle (the child leads its own group above).
+        let group = astra_process::ProcessGroup::attach_owned(&child);
 
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let log = Arc::new(Mutex::new(LogBuffer::new()));
@@ -261,7 +267,7 @@ impl ProcessManager {
                 loop {
                     match tokio::io::AsyncReadExt::read(&mut out, &mut buf).await {
                         Ok(0) | Err(_) => break,
-                        Ok(n) => log.lock().unwrap().append(&buf[..n]),
+                        Ok(n) => log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).append(&buf[..n]),
                     }
                 }
             });
@@ -274,90 +280,83 @@ impl ProcessManager {
                 loop {
                     match tokio::io::AsyncReadExt::read(&mut err, &mut buf).await {
                         Ok(0) | Err(_) => break,
-                        Ok(n) => log.lock().unwrap().append(&buf[..n]),
+                        Ok(n) => log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).append(&buf[..n]),
                     }
                 }
             });
         }
 
-        // Reap waiter: polls try_wait under the shared child lock and records
-        // the terminal state; kill paths share the same lock, so no ownership
-        // juggling between reaper and shell_kill is needed.
+        // Reaper: owns the child and awaits its exit asynchronously (OS-driven
+        // notification — no 50ms polling loop). A kill signal terminates the
+        // direct child as backstop (the process group / Job Object usually
+        // already took the tree down).
         let exit = Arc::new(Mutex::new(None::<ExitInfo>));
-        let child = Arc::new(Mutex::new(child));
-        let reap_child = Arc::clone(&child);
+        let (kill_tx, mut kill_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
         let reap_exit = Arc::clone(&exit);
         tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                let mut guard = reap_child.lock().unwrap();
-                match guard.try_wait() {
-                    Ok(Some(status)) => {
-                        *reap_exit.lock().unwrap() = Some(ExitInfo {
-                            code: status.code(),
-                        });
-                        break;
-                    }
-                    Ok(None) => continue,
-                    // A probe error must not leave the task stuck at
-                    // "running" forever (the chip would never clear); record
-                    // an unknown exit instead. The process is likely gone or
-                    // unobservable either way.
-                    Err(_) => {
-                        *reap_exit.lock().unwrap() = Some(ExitInfo { code: None });
-                        break;
-                    }
+            let mut child = child;
+            let status = tokio::select! {
+                res = child.wait() => res,
+                _ = kill_rx.recv() => {
+                    let _ = child.start_kill();
+                    child.wait().await
                 }
-            }
+            };
+            // A wait/probe error must not leave the task stuck at "running"
+            // forever (the chip would never clear); record an unknown exit.
+            let code = status.ok().and_then(|s| s.code());
+            *reap_exit
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(ExitInfo { code });
         });
 
         let task = Arc::new(Task {
             command: command.to_string(),
             project_root: root.to_path_buf(),
             started_at: Instant::now(),
-            child,
+            kill_tx,
+            group,
             log,
             exit,
             read_cursor: Mutex::new(0),
             scope: self.scope.current(),
         });
-        self.tasks.lock().unwrap().insert(id, task);
+        self.tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(id, task);
         Ok(id)
     }
 
-    /// Kill a task's whole process group (unix) / direct child (windows).
-    /// Returns true when a task was found and termination was requested.
-    /// Public for the astra-task `ShellTaskBackend` cancel path.
-    /// Scope-checked: a task of another scope is not found (no kill, no
-    /// existence leak).
+    /// Kill a task's whole process tree. Returns true when a task was found
+    /// and termination was requested. Public for the astra-task
+    /// `ShellTaskBackend` cancel path. Scope-checked: a task of another scope
+    /// is not found (no kill, no existence leak).
     pub fn kill(&self, id: u64) -> bool {
         let Some(task) = self.lookup(id) else {
             return false;
         };
-        let already_exited = task.exit.lock().unwrap().is_some();
-        if !already_exited {
-            #[cfg(unix)]
-            {
-                let pid = task.child.lock().unwrap().id();
-                if let Some(pid) = pid {
-                    // Negative pid targets the process group (child is the
-                    // leader because of process_group(0)). Absolute path:
-                    // /bin is on every PATH, but the runtime rule forbids
-                    // bare Command::new names.
-                    let _ = std::process::Command::new("/bin/kill")
-                        .args(["-9", &format!("-{pid}")])
-                        .output();
-                }
+        // Hold the exit lock across the decision and the signal so the reaper
+        // cannot record exit in between (the previous check/signal gap let a
+        // just-exited PID be signalled again).
+        let exit = task
+            .exit
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if exit.is_none() {
+            // Whole tree first (unix process group / windows Job Object),
+            // then signal the reaper to terminate the direct child as backstop.
+            if let Some(group) = &task.group {
+                group.kill();
             }
-            // Fallback / windows path: terminate the direct child.
-            let _ = task.child.lock().unwrap().start_kill();
+            let _ = task.kill_tx.send(());
         }
         true
     }
 
     /// Kill everything still alive; called on app exit (Drop).
     fn kill_all(&self) {
-        let ids: Vec<u64> = { self.tasks.lock().unwrap().keys().copied().collect() };
+        let ids: Vec<u64> = { self.tasks.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).keys().copied().collect() };
         for id in ids {
             self.kill(id);
         }
@@ -373,7 +372,7 @@ impl ProcessManager {
                 command: t.command.clone(),
                 project_root: t.project_root.display().to_string(),
                 status: t.status_label().to_string(),
-                exit_code: t.exit.lock().unwrap().as_ref().and_then(|e| e.code),
+                exit_code: t.exit.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_ref().and_then(|e| e.code),
                 runtime_secs: t.started_at.elapsed().as_secs(),
             })
             .collect()
@@ -383,15 +382,15 @@ impl ProcessManager {
     /// Scope-checked: another scope's task reads as not-found.
     pub fn full_log(&self, id: u64) -> Option<String> {
         let t = self.lookup(id)?;
-        let bytes = t.log.lock().unwrap().read_since(0).1;
-        Some(String::from_utf8_lossy(&bytes).into_owned())
+        let bytes = t.log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).read_since(0).1;
+        Some(astra_process::decode_bytes(&bytes))
     }
 
     /// Exit probe of one task for the astra-task `ShellTaskBackend`:
     /// `None` = unknown id (or another scope's task).
     pub fn exit_status(&self, id: u64) -> Option<ProcessExit> {
         let t = self.lookup(id)?;
-        let exit = t.exit.lock().unwrap();
+        let exit = t.exit.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         Some(
             exit.as_ref()
                 .map_or(ProcessExit::Running, |e| ProcessExit::Exited(e.code)),
@@ -467,7 +466,10 @@ fn lossy_capped(bytes: &[u8]) -> String {
     if bytes.is_empty() {
         return String::new();
     }
-    cap_text(String::from_utf8_lossy(bytes).into_owned())
+    // Encoding-aware (P0-2): UTF-8 first, Windows ANSI code page fallback —
+    // the buffer may start mid-character after tail trimming, which the
+    // decoder absorbs instead of dropping the line.
+    cap_text(astra_process::decode_bytes(bytes))
 }
 
 /// Extract local dev-server URLs from process output. Recognizes the common
@@ -510,6 +512,8 @@ struct ShellBackground {
     /// can track them. `None` keeps the legacy behavior (pure shell tools).
     tasks: Option<Arc<TaskManager>>,
     texts: astra_permission::SharedTextPack,
+    /// Base text + the real execution environment (shell/syntax/encoding).
+    description: String,
 }
 
 #[async_trait]
@@ -526,9 +530,7 @@ impl AgentTool for ShellBackground {
         ToolRisk::High
     }
     fn description(&self) -> &str {
-        "Start a long-running command in the project root in the background (dev server / watch / long task); returns the task ID immediately. \
-         Use shell_status to view output incrementally (to discover listening ports, build errors) and shell_kill to stop. \
-         Dangerous commands such as privilege escalation or deleting the root are forbidden (built-in rules that confirmation cannot lift)"
+        &self.description
     }
     fn parameters_schema(&self) -> Value {
         json!({
@@ -566,8 +568,10 @@ impl AgentTool for ShellBackground {
             {
                 Ok(view) => Some(view.id.0.clone()),
                 Err(e) => {
-                    eprintln!(
-                        "[shell_background] task adopt failed (process {id} still runs): {e}"
+                    tracing::warn!(
+                        task = id,
+                        error = %e,
+                        "task adopt failed (process still runs)"
                     );
                     None
                 }
@@ -579,8 +583,8 @@ impl AgentTool for ShellBackground {
         tokio::time::sleep(READ_GRACE).await;
         let (label, first_logs) = match self.manager.lookup(id) {
             Some(t) => {
-                let (start, bytes) = t.log.lock().unwrap().read_since(0);
-                *t.read_cursor.lock().unwrap() = start + bytes.len() as u64;
+                let (start, bytes) = t.log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).read_since(0);
+                *t.read_cursor.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = start + bytes.len() as u64;
                 (t.status_label(), lossy_capped(&bytes))
             }
             None => ("running", String::new()),
@@ -652,7 +656,7 @@ impl AgentTool for ShellStatus {
                     return Err(Error::tool("shell_status", format!("task not found: {id}")));
                 };
                 let (status_line, logs) = {
-                    let exit = task.exit.lock().unwrap();
+                    let exit = task.exit.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                     let runtime = task.started_at.elapsed().as_secs();
                     let status_line = match &*exit {
                         Some(info) => format!(
@@ -666,10 +670,10 @@ impl AgentTool for ShellStatus {
                     let cursor = if want_all {
                         0
                     } else {
-                        *task.read_cursor.lock().unwrap()
+                        *task.read_cursor.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
                     };
-                    let (start, bytes) = task.log.lock().unwrap().read_since(cursor);
-                    *task.read_cursor.lock().unwrap() = start + bytes.len() as u64;
+                    let (start, bytes) = task.log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).read_since(cursor);
+                    *task.read_cursor.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = start + bytes.len() as u64;
                     (status_line, lossy_capped(&bytes))
                 };
                 let mut summary = status_line;
@@ -744,9 +748,9 @@ impl AgentTool for ShellKill {
         // Give the reaper a moment so the reply reflects the final state.
         tokio::time::sleep(Duration::from_millis(150)).await;
         let status = {
-            let tasks = self.manager.tasks.lock().unwrap();
+            let tasks = self.manager.tasks.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             match tasks.get(&id) {
-                Some(t) => match &*t.exit.lock().unwrap() {
+                Some(t) => match &*t.exit.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) {
                     Some(info) => format!(
                         "task {id} stopped ({})",
                         info.code
@@ -788,11 +792,19 @@ pub fn register_with_texts(
     tasks: Option<Arc<TaskManager>>,
     texts: astra_permission::SharedTextPack,
 ) -> crate::tool::ToolRegistry {
+    let description = format!(
+        "Start a long-running command in the project root in the background (dev server / watch / long task); returns the task ID immediately. \
+         Use shell_status to view output incrementally (to discover listening ports, build errors) and shell_kill to stop. \
+         Dangerous commands such as privilege escalation or deleting the root are forbidden (built-in rules that confirmation cannot lift).\n\n\
+         Execution environment (write commands for THIS shell):\n{}",
+        astra_process::shell::environment_summary()
+    );
     reg.register(ShellBackground {
         root: root.to_path_buf(),
         manager: Arc::clone(&manager),
         texts,
         tasks: tasks.clone(),
+        description,
     })
     .register(ShellStatus {
         manager: Arc::clone(&manager),
@@ -846,6 +858,7 @@ mod tests {
             manager: Arc::clone(mgr),
             tasks: None,
             texts: std::sync::Arc::new(astra_permission::TextPack::default()),
+            description: "test".into(),
         }
     }
 
@@ -857,12 +870,9 @@ mod tests {
     async fn short_command_completes_with_exit_code_and_logs() {
         let mgr = Arc::new(ProcessManager::new());
         let tool = bg_tool(&tmp_root("done"), &mgr);
-        // cmd 里 `;` 不是命令分隔符（会被整串 echo），用 `&&` + `exit /b`
-        let command = if cfg!(windows) {
-            "echo hello-bg && exit /b 3"
-        } else {
-            "echo hello-bg; exit 3"
-        };
+        // Agent shells are POSIX sh (unix) or PowerShell (windows); both use
+        // `;` as a statement separator and `exit N` for the exit code.
+        let command = "echo hello-bg; exit 3";
         let out = content(
             tool.call(json!({ "command": command }), &ctx())
                 .await
@@ -882,10 +892,10 @@ mod tests {
         // Wait for the reaper to record exit.
         for _ in 0..50 {
             {
-                let tasks = mgr.tasks.lock().unwrap();
+                let tasks = mgr.tasks.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 if tasks
                     .get(&id)
-                    .map(|t| t.exit.lock().unwrap().is_some())
+                    .map(|t| t.exit.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_some())
                     .unwrap_or(false)
                 {
                     break;
@@ -925,6 +935,7 @@ mod tests {
             manager: Arc::clone(&mgr),
             tasks: Some(Arc::clone(&task_mgr)),
             texts: std::sync::Arc::new(astra_permission::TextPack::default()),
+            description: "test".into(),
         };
         let out = content(
             tool.call(json!({ "command": "echo adopted; exit 0" }), &ctx())
@@ -983,6 +994,7 @@ mod tests {
             manager: Arc::clone(&mgr),
             tasks: Some(Arc::clone(&task_mgr)),
             texts: std::sync::Arc::new(astra_permission::TextPack::default()),
+            description: "test".into(),
         };
         let out = content(
             tool.call(json!({ "command": "sleep 30" }), &ctx())
@@ -1112,10 +1124,10 @@ mod tests {
 
         for _ in 0..50 {
             {
-                let tasks = mgr.tasks.lock().unwrap();
+                let tasks = mgr.tasks.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 if tasks
                     .get(&id)
-                    .map(|t| t.exit.lock().unwrap().is_some())
+                    .map(|t| t.exit.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_some())
                     .unwrap_or(false)
                 {
                     break;
@@ -1124,10 +1136,10 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let exited = {
-            let tasks = mgr.tasks.lock().unwrap();
+            let tasks = mgr.tasks.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             tasks
                 .get(&id)
-                .map(|t| t.exit.lock().unwrap().is_some())
+                .map(|t| t.exit.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_some())
                 .unwrap_or(false)
         };
         assert!(exited, "task must reach exited state after kill");
@@ -1147,7 +1159,7 @@ mod tests {
             assert!(!err.is_empty(), "veto must reject {cmd}");
         }
         assert!(
-            mgr.tasks.lock().unwrap().is_empty(),
+            mgr.tasks.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_empty(),
             "no task spawned on veto"
         );
     }
@@ -1199,13 +1211,13 @@ mod tests {
                 .lock()
                 .unwrap()
                 .values()
-                .all(|t| t.exit.lock().unwrap().is_some());
-            if all_exited && mgr.tasks.lock().unwrap().len() >= 16 {
+                .all(|t| t.exit.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_some());
+            if all_exited && mgr.tasks.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).len() >= 16 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert_eq!(mgr.tasks.lock().unwrap().len(), 16, "history preserved");
+        assert_eq!(mgr.tasks.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).len(), 16, "history preserved");
         // Without eviction this spawn would fail with "limit reached".
         let out = content(
             tool.call(json!({ "command": "echo ok" }), &ctx())
@@ -1214,7 +1226,7 @@ mod tests {
         );
         assert!(out.contains("task_id="), "spawn must succeed, got: {out}");
         // At least one exited entry was evicted to make room.
-        assert!(mgr.tasks.lock().unwrap().len() <= 16);
+        assert!(mgr.tasks.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).len() <= 16);
     }
 
     /// A reaper probe error must record an unknown exit instead of leaving
@@ -1229,9 +1241,11 @@ mod tests {
             command: "x".into(),
             project_root: std::path::PathBuf::from("."),
             started_at: Instant::now(),
-            child: Arc::new(Mutex::new(
-                tokio::process::Command::new("true").spawn().unwrap(),
-            )),
+            kill_tx: {
+                let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+                tx
+            },
+            group: None,
             log: Arc::new(Mutex::new(LogBuffer::new())),
             exit: Arc::new(Mutex::new(Some(ExitInfo { code: None }))),
             read_cursor: Mutex::new(0),

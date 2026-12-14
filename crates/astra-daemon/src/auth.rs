@@ -260,7 +260,7 @@ mod tests {
         let auth = auth_with_master("t");
         let (ticket, _) = auth.issue_ticket(&KeyScope::All);
         {
-            let mut tickets = auth.tickets.lock().unwrap();
+            let mut tickets = auth.tickets.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some(grant) = tickets.get_mut(&ticket) {
                 grant.expires_at = 0;
             }

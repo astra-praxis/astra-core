@@ -611,7 +611,7 @@ pub async fn open_stream(
                 last_err = if has_images {
                     format!("HTTP {status}: image request rejected; verify model vision and user_image_url gateway support (response body redacted)")
                 } else {
-                    let body_text = r.text().await.unwrap_or_default();
+                    let body_text = read_error_body(r).await;
                     format_gateway_error(status, &body_text)
                 };
                 if !category.is_retryable() {
@@ -698,6 +698,26 @@ fn truncate(s: &str, max: usize) -> &str {
 /// vendor-specific codes; hosts/UI may match on the bracketed code for
 /// product hints. Non-JSON bodies and missing fields fall back to the raw
 /// truncated body so nothing is lost.
+/// Read an error-response body with a hard cap so a gateway echoing a huge
+/// payload cannot exhaust memory (256 KB is plenty for error JSON/HTML).
+pub(crate) async fn read_error_body(mut r: reqwest::Response) -> String {
+    const CAP: usize = 256 * 1024;
+    let mut body: Vec<u8> = Vec::new();
+    loop {
+        match r.chunk().await {
+            Ok(Some(chunk)) => {
+                if body.len() + chunk.len() > CAP {
+                    break;
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&body).into_owned()
+}
+
 pub(crate) fn format_gateway_error(status: reqwest::StatusCode, body: &str) -> String {
     let parsed = serde_json::from_str::<Value>(body.trim()).ok();
     let err = parsed.as_ref().and_then(|v| v.get("error"));

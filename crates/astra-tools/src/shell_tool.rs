@@ -31,28 +31,58 @@ const SHELL_OUTPUT_CAP: usize = 10_000;
 /// - contains no .. path component (relative upward escape)
 /// - no absolute-path token pointing outside the project / to the root
 ///   (including redirect targets, e.g. 2>/dev/null)
+/// - no statically unknowable expansion (`%VAR%` on Windows, `$env:NAME`,
+///   `$(...)`)
+///
+/// Platform-aware since the Windows stabilization pass: Windows drive paths
+/// (`C:\…`), UNC paths (`\\server\share`), backslash `..\` escapes and
+/// mixed separators are recognized, and paths are compared case-insensitively
+/// with lexical normalization (non-existent paths cannot be canonicalized).
 ///
 /// This is a heuristic (working directory fixed to the project root), not a
-/// sandbox guarantee: environment-variable interpolation (e.g. FOO=/abs cmd),
-/// process substitution and other complex syntax are not recognized;
-/// privilege-escalation / system-level commands are still intercepted at
-/// execution time by hardcoded_deny_reason.
+/// sandbox guarantee: unrecognized dynamic syntax is conservatively treated
+/// as escaping, so an unusual token can only cause an extra confirmation
+/// dialog, never a silent auto-allow. Privilege-escalation / system-level
+/// commands are still intercepted at execution time by shell_veto_reason.
 /// Not confined → normal confirmation dialog, never auto-allowed.
 /// The host PermissionHub's auto-allow also reuses this function (pub for the
 /// host to reference).
 pub fn shell_command_project_confined(root: &Path, cmd: &str) -> bool {
+    path_is_confined(root, cmd, cfg!(windows))
+}
+
+/// Platform-parameterized implementation: unit tests exercise the Windows
+/// rules on any host OS.
+pub(crate) fn path_is_confined(root: &Path, cmd: &str, windows: bool) -> bool {
     if cmd.contains('~') || cmd.contains("$HOME") || cmd.contains("${HOME}") {
         return false;
     }
-    let root_s = root.to_string_lossy().into_owned();
+    // Dynamic expansions that cannot be checked statically. Conservative:
+    // false positives only cost a confirmation dialog.
+    if windows && cmd.contains('%') {
+        // cmd.exe `%VAR%`
+        return false;
+    }
+    if cmd.to_ascii_lowercase().contains("$env:") {
+        // PowerShell environment variable
+        return false;
+    }
+    if cmd.contains("$(") {
+        // command substitution
+        return false;
+    }
+
     for token in cmd.split_whitespace() {
         // .gitignore-style exclusion semantics are not used; only tokens that
         // look like paths matter
         let t = token.trim_matches(|c| c == '"' || c == '\'');
-        // Any remaining path component is .. → escape (filenames like ./..txt
-        // have no standalone .. component and are not false-positived)
-        if t.split('/').any(|seg| seg == "..") {
-            return false;
+        if t.is_empty() {
+            continue;
+        }
+        // cmd.exe switches (`dir /b`, `findstr /s`) are not paths. Only short
+        // single-segment /x tokens qualify; `/dir/file` still reads as a path.
+        if windows && is_windows_switch(t) {
+            continue;
         }
         // Strip redirect prefixes (2>/dev/null → /dev/null; >>x → x)
         let mut p = t;
@@ -60,6 +90,7 @@ pub fn shell_command_project_confined(root: &Path, cmd: &str) -> bool {
             let stripped = p
                 .strip_prefix("2>")
                 .or_else(|| p.strip_prefix("1>"))
+                .or_else(|| p.strip_prefix("*>"))
                 .or_else(|| p.strip_prefix(">>"))
                 .or_else(|| p.strip_prefix('>'))
                 .or_else(|| p.strip_prefix('<'));
@@ -68,14 +99,114 @@ pub fn shell_command_project_confined(root: &Path, cmd: &str) -> bool {
                 _ => break,
             }
         }
-        if p.starts_with('/') {
-            let confined = p == root_s || p.starts_with(&format!("{root_s}/"));
-            if !confined {
-                return false;
-            }
+        if p.is_empty() {
+            continue;
+        }
+        // Any path segment `..` escapes (checked on both separators: on
+        // Windows `..\secret` is the escape form).
+        let normalized = if windows {
+            p.replace('\\', "/")
+        } else {
+            p.to_owned()
+        };
+        if normalized.split('/').any(|seg| seg == "..") {
+            return false;
+        }
+        if is_absolute_like(p, windows) && !path_within(root, p, windows) {
+            return false;
         }
     }
     true
+}
+
+/// Short cmd-style switch: `/s`, `/b`, `/fi` — not `/dir/file`.
+fn is_windows_switch(token: &str) -> bool {
+    token.len() >= 2
+        && token.len() <= 4
+        && token.starts_with('/')
+        && token[1..].chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+/// Does the token look like an absolute path on the given platform?
+fn is_absolute_like(token: &str, windows: bool) -> bool {
+    if !windows {
+        return token.starts_with('/');
+    }
+    let bytes = token.as_bytes();
+    // Drive prefix: C:\ C:/
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        return true;
+    }
+    // UNC: \\server\share — or //server/share
+    if token.starts_with("\\\\") || token.starts_with("//") {
+        return true;
+    }
+    // Rooted without a drive (`\foo`, `/foo`): current drive's root, i.e.
+    // outside the project unless it lexically resolves back inside.
+    token.starts_with('\\') || token.starts_with('/')
+}
+
+/// Lexical containment check: normalize both sides (separators, `.`, `..`)
+/// and compare component prefixes. Non-existent paths have no canonical
+/// form, so lexical normalization is the only option; `..` was already
+/// rejected above, so the check cannot be fooled by traversal.
+fn path_within(root: &Path, candidate: &str, windows: bool) -> bool {
+    let root_str = root.to_string_lossy().replace('\\', "/");
+    let root_comps = normalize_components(&root_str);
+
+    let mut cand_str = candidate.replace('\\', "/");
+    if windows {
+        // Rooted without a drive → apply the root's drive (C:\foo).
+        if cand_str.starts_with('/')
+            && !cand_str.starts_with("//")
+            && !has_drive_prefix(&cand_str)
+            && !root_str.starts_with("//")
+        {
+            if let Some(drive) = drive_prefix(&root_str) {
+                cand_str = format!("{drive}{cand_str}");
+            }
+        }
+    }
+    let cand_comps = normalize_components(&cand_str);
+    if cand_comps.len() < root_comps.len() {
+        return false;
+    }
+    cand_comps.iter().zip(root_comps.iter()).all(|(a, b)| {
+        if windows {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    })
+}
+
+/// Split into components, dropping empty/`.` segments and folding `..` (which
+/// cannot climb above the root of an absolute path).
+fn normalize_components(path: &str) -> Vec<String> {
+    let mut comps: Vec<String> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                comps.pop();
+            }
+            other => comps.push(other.to_owned()),
+        }
+    }
+    comps
+}
+
+fn has_drive_prefix(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn drive_prefix(path: &str) -> Option<String> {
+    has_drive_prefix(path).then(|| path[..2].to_owned())
 }
 
 /// Truncate output to the cap (on character boundaries, avoiding cutting
@@ -91,6 +222,10 @@ pub(crate) fn cap_output(s: String) -> String {
 struct ShellExecute {
     root: PathBuf,
     texts: astra_permission::SharedTextPack,
+    /// `description()` output: base text + the real execution environment
+    /// (shell, syntax family, PATH separator, encoding policy) so the model
+    /// writes commands for the shell that will actually run them.
+    description: String,
 }
 
 #[async_trait]
@@ -107,8 +242,7 @@ impl AgentTool for ShellExecute {
         ToolRisk::High
     }
     fn description(&self) -> &str {
-        "Run a shell command in the project root (e.g. pandoc/python/build tools); every execution asks the user for confirmation. \
-         The working directory is fixed to the project root; dangerous commands such as privilege escalation or deleting the root are forbidden (built-in rules that confirmation cannot lift)"
+        &self.description
     }
     fn parameters_schema(&self) -> Value {
         json!({
@@ -137,14 +271,12 @@ impl AgentTool for ShellExecute {
         );
 
         // Arguments are passed directly as argv without shell interpolation;
-        // kill_on_drop ensures the child process is terminated on timeout/cancel
-        let shell = astra_process::resolve_sync(if cfg!(windows) { "cmd" } else { "sh" });
-        let mut cmd = tokio::process::Command::new(&shell.program);
-        if cfg!(windows) {
-            cmd.args(["/C", command]);
-        } else {
-            cmd.args(["-c", command]);
-        }
+        // kill_on_drop ensures the direct child is terminated on
+        // timeout/cancel, and the process group / Job Object reaches the rest
+        // of the tree (P0-3).
+        let shell = astra_process::agent_shell()
+            .map_err(|e| Error::tool("shell_execute", e.to_string()))?;
+        let mut cmd = shell.command(command);
         // Enriched child PATH: version-manager shim dirs + common install
         // locations lead, so user commands (`pandoc`, `npx`, …) resolve the
         // same way they do in the user's terminal, even on GUI-launched
@@ -154,10 +286,16 @@ impl AgentTool for ShellExecute {
             .kill_on_drop(true)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
+        // Own process group on unix so a timeout can kill the whole tree.
+        #[cfg(unix)]
+        cmd.process_group(0);
         astra_process::hide_console_window(&mut cmd);
         let child = cmd
             .spawn()
             .map_err(|e| Error::tool("shell_execute", format!("failed to spawn: {e}")))?;
+        // Windows: Job Object for the tree (best effort — None falls back to
+        // killing the direct child).
+        let group = astra_process::ProcessGroup::attach(&child);
 
         enum Outcome {
             Done(std::io::Result<std::process::Output>),
@@ -171,21 +309,30 @@ impl AgentTool for ShellExecute {
         })
         .await;
 
+        if matches!(&outcome, Err(_) | Ok(Outcome::Cancelled)) {
+            // Termination path: take the whole tree down (unix group /
+            // windows job), then the direct child as backstop.
+            if let Some(group) = &group {
+                group.kill();
+            }
+        }
         match outcome {
             // On timeout/cancel the future is dropped; kill_on_drop terminates
-            // the child process
+            // the direct child, the group kill above covers descendants.
             Err(_) => Err(Error::tool(
                 "shell_execute",
                 format!(
-                    "command timed out ({}s), child process terminated; try breaking the task into smaller steps or increasing timeout_secs",
+                    "command timed out ({}s), process tree terminated; try breaking the task into smaller steps or increasing timeout_secs",
                     timeout.as_secs()
                 ),
             )),
             Ok(Outcome::Cancelled) => Err(Error::tool("shell_execute", "cancelled")),
             Ok(Outcome::Done(res)) => {
                 let out = res.map_err(|e| Error::tool("shell_execute", e.to_string()))?;
-                let stdout = cap_output(String::from_utf8_lossy(&out.stdout).into_owned());
-                let stderr = cap_output(String::from_utf8_lossy(&out.stderr).into_owned());
+                // Encoding-aware decoding (P0-2): UTF-8 first, Windows ANSI
+                // code page fallback, no whole-line loss on invalid bytes.
+                let stdout = cap_output(astra_process::decode_bytes(&out.stdout));
+                let stderr = cap_output(astra_process::decode_bytes(&out.stderr));
                 let code = out.status.code().unwrap_or(-1);
                 // No exit-code prefix on success (noise); a nonzero exit code
                 // is business information for the model and must be kept
@@ -231,9 +378,16 @@ pub fn register_with_texts(
     root: &Path,
     texts: astra_permission::SharedTextPack,
 ) -> crate::tool::ToolRegistry {
+    let description = format!(
+        "Run a shell command in the project root (e.g. pandoc/python/build tools); every execution asks the user for confirmation. \
+         The working directory is fixed to the project root; dangerous commands such as privilege escalation or deleting the root are forbidden (built-in rules that confirmation cannot lift).\n\n\
+         Execution environment (write commands for THIS shell):\n{}",
+        astra_process::shell::environment_summary()
+    );
     reg.register(ShellExecute {
         root: root.to_path_buf(),
         texts,
+        description,
     })
 }
 
@@ -302,6 +456,60 @@ mod tests {
         assert!(!confined(root, "ls /Users/u/work/astra-evil/x"));
     }
 
+    // ===== Windows path rules (P0-4), runnable on any host =====
+
+    #[test]
+    fn windows_confined_paths() {
+        let root = Path::new(r"C:\work\proj");
+        // Relative paths and project-internal absolute paths are confined.
+        assert!(path_is_confined(root, "dir /b", true)); // switch, not path
+        assert!(path_is_confined(root, r"type C:\work\proj\a.txt", true));
+        assert!(path_is_confined(root, "type c:/work/proj/a.txt", true)); // case-insensitive
+        assert!(path_is_confined(root, r"type .\src\main.rs", true));
+        assert!(path_is_confined(root, r"copy a.txt b.txt", true));
+        // Drive paths, UNC paths, backslash traversal and dynamic expansions
+        // all escape.
+        assert!(!path_is_confined(
+            root,
+            r"type C:\Windows\System32\drivers\etc\hosts",
+            true
+        ));
+        assert!(!path_is_confined(root, r"type D:\secret.txt", true));
+        assert!(!path_is_confined(root, r"type \\server\share\x", true));
+        assert!(!path_is_confined(root, r"type ..\secret.txt", true));
+        assert!(!path_is_confined(root, r"type %TEMP%\x", true));
+        assert!(!path_is_confined(root, r"type $env:TEMP\x", true));
+        assert!(!path_is_confined(root, "dir C:/Windows", true));
+        assert!(!path_is_confined(root, r"dir \Windows", true));
+        assert!(!path_is_confined(root, r"type C:\work\proj-evil\x", true));
+    }
+
+    #[test]
+    fn windows_unc_root_containment() {
+        let root = Path::new(r"\\server\share\proj");
+        assert!(path_is_confined(
+            root,
+            r"type \\server\share\proj\a.txt",
+            true
+        ));
+        assert!(!path_is_confined(
+            root,
+            r"type \\server\share\other\a.txt",
+            true
+        ));
+    }
+
+    #[test]
+    fn unix_treats_drive_like_tokens_as_file_names() {
+        // On unix `C:\notes.txt` is an ordinary relative file name — it must
+        // not be read as an absolute escape.
+        let root = Path::new("/Users/u/work/astra");
+        assert!(path_is_confined(root, r"cat C:\notes.txt", false));
+        // On unix the backslash is a literal file-name character, not a
+        // separator, so `..\notes.txt` is a relative file inside the project.
+        assert!(path_is_confined(root, r"cat ..\notes.txt", false));
+    }
+
     // ===== The tool itself (real subprocess, machine-independent cases) =====
 
     fn ctx() -> (ToolContext, tokio_util::sync::CancellationToken) {
@@ -325,6 +533,7 @@ mod tests {
         ShellExecute {
             root: std::env::temp_dir(),
             texts: std::sync::Arc::new(astra_permission::TextPack::default()),
+            description: "test".into(),
         }
     }
 
@@ -399,8 +608,8 @@ mod tests {
         // timeout_secs 500 > cap 300; but sleep 5 will first hit the 2s
         // timeout (clamping does not change normal semantics; here we only
         // verify the timeout takes effect and returns an error).
-        // Windows 上 cmd 被杀后 sleep 孤儿仍持有测试输出管道直到自然退出，
-        // 命令时长决定整个测试二进制的存活时间，所以用短 sleep。
+        // Kept short: on Windows the process tree is job-killed (P0-3), but a
+        // short sleep keeps the test binary's lifetime minimal either way.
         let err = tool()
             .call(json!({"command": "sleep 5", "timeout_secs": 2}), &ctx)
             .await

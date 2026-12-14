@@ -163,7 +163,7 @@ so the desktop app (and any other host) depends on them by version — a single
 clone of the app repo builds out of the box:
 
 ```toml
-agent-core = { package = "astra-agent", version = "0.1.0" }
+agent-core = { package = "astra-agent", version = "0.1.1" }
 ```
 
 When hacking on the runtime and a host together, point Cargo at a local

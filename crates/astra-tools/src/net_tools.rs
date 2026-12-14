@@ -73,8 +73,9 @@ pub(crate) fn ip_is_forbidden(ip: IpAddr) -> bool {
 }
 
 /// Resolve the host and verify it is not in the blocklist (checked after DNS,
-/// not just on the string).
-async fn verify_host_allowed(parsed: &Url) -> Result<()> {
+/// not just on the string). Returns the verified addresses so the caller can
+/// pin the connection to them (closes the DNS-rebinding TOCTOU window).
+async fn verify_host_allowed(parsed: &Url) -> Result<Vec<std::net::SocketAddr>> {
     let host = parsed
         .host_str()
         .ok_or_else(|| Error::tool("fetch", format!("URL has no host: {parsed}")))?;
@@ -100,7 +101,7 @@ async fn verify_host_allowed(parsed: &Url) -> Result<()> {
             ));
         }
     }
-    Ok(())
+    Ok(addrs)
 }
 
 /// A single request (no redirect following). Returns the redirect target or the final text.
@@ -109,7 +110,7 @@ enum FetchStep {
     Complete(String),
 }
 
-async fn fetch_step(client: &reqwest::Client, url: &str) -> Result<FetchStep> {
+async fn fetch_step(url: &str) -> Result<FetchStep> {
     let normalized = normalize_url(url);
     let parsed = Url::parse(&normalized)
         .map_err(|e| Error::tool("fetch", format!("Invalid URL {normalized}: {e}")))?;
@@ -119,7 +120,10 @@ async fn fetch_step(client: &reqwest::Client, url: &str) -> Result<FetchStep> {
             format!("Only http/https is supported, rejected: {normalized}"),
         ));
     }
-    verify_host_allowed(&parsed).await?;
+    let addrs = verify_host_allowed(&parsed).await?;
+    // Pin DNS: the connection must go to the exact addresses that passed the
+    // SSRF gate, not to a second lookup (DNS rebinding TOCTOU).
+    let client = pinned_client(&parsed, &addrs)?;
 
     let resp = client
         .get(parsed.clone())
@@ -218,19 +222,29 @@ fn convert_body(body: &[u8], content_type: &str) -> Result<String> {
         .map_err(|e| Error::tool("fetch", format!("HTML to Markdown conversion failed: {e}")))
 }
 
-pub struct FetchTool {
-    client: reqwest::Client,
+const FETCH_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36 AstraAgent/0.1";
+
+/// Client bound to the verified addresses of one host (see `fetch_step`).
+fn pinned_client(parsed: &Url, addrs: &[std::net::SocketAddr]) -> Result<reqwest::Client> {
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| Error::tool("fetch", format!("URL has no host: {parsed}")))?;
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(FETCH_TIMEOUT)
+        .user_agent(FETCH_USER_AGENT)
+        .resolve_to_addrs(host, addrs)
+        .build()
+        .map_err(|e| Error::tool("fetch", format!("Failed to initialize HTTP client: {e}")))
 }
+
+pub struct FetchTool;
 
 impl FetchTool {
     pub fn new() -> Result<Self> {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(FETCH_TIMEOUT)
-            .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36 AstraAgent/0.1")
-            .build()
-            .map_err(|e| Error::tool("fetch", format!("Failed to initialize HTTP client: {e}")))?;
-        Ok(Self { client })
+        // The HTTP client is built per request so it can be pinned to the
+        // addresses that passed the SSRF gate (see `pinned_client`).
+        Ok(Self)
     }
 }
 
@@ -285,7 +299,7 @@ impl AgentTool for FetchTool {
                 _ = ctx.cancelled.cancelled() => {
                     return Err(Error::tool("fetch", "cancelled"));
                 }
-                r = fetch_step(&self.client, &current) => r?,
+                r = fetch_step(&current) => r?,
             };
             match step {
                 FetchStep::Complete(text) => break text,
@@ -778,6 +792,36 @@ impl AgentTool for WebSearchTool {
 }
 
 impl WebSearchTool {
+    /// Stream a search response with the same 5 MB cap as `fetch`, so a
+    /// hostile or misconfigured endpoint cannot exhaust daemon memory.
+    async fn read_search_body(tool: &str, resp: reqwest::Response) -> Result<Vec<u8>> {
+        if let Some(len) = resp.content_length() {
+            if len as usize > MAX_BODY_BYTES {
+                return Err(Error::tool(
+                    tool,
+                    format!(
+                        "Search response too large ({} MB), limit is 5 MB",
+                        len / 1024 / 1024
+                    ),
+                ));
+            }
+        }
+        let mut body: Vec<u8> = Vec::new();
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk
+                .map_err(|e| Error::tool(tool, format!("Failed to read search results: {e}")))?;
+            if body.len() + chunk.len() > MAX_BODY_BYTES {
+                return Err(Error::tool(
+                    tool,
+                    "search response exceeds the 5 MB limit, aborted",
+                ));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body)
+    }
+
     /// Scrape an HTML results page (Bing / DuckDuckGo share the same flow;
     /// only the result extractor differs).
     async fn search_html(
@@ -802,13 +846,22 @@ impl WebSearchTool {
                 ),
             ));
         }
-        let html = resp.text().await.map_err(|e| {
-            Error::tool("search_web", format!("Failed to read search results: {e}"))
-        })?;
+        let body = Self::read_search_body("search_web", resp).await?;
+        let html = String::from_utf8_lossy(&body);
         Ok(parse(&html))
     }
 
     async fn search_searx(&self, url: &str, ctx: &ToolContext) -> Result<Vec<SearchResult>> {
+        // The endpoint comes from host config, but still reject non-HTTP(S)
+        // schemes early with a clear error.
+        let parsed = Url::parse(url)
+            .map_err(|e| Error::tool("search_web", format!("Invalid SearXNG endpoint URL: {e}")))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(Error::tool(
+                "search_web",
+                format!("Only http/https SearXNG endpoints are supported, got: {url}"),
+            ));
+        }
         let resp = tokio::select! {
             _ = ctx.cancelled.cancelled() => {
                 return Err(Error::tool("search_web", "cancelled"));
@@ -825,13 +878,13 @@ impl WebSearchTool {
                 ),
             ));
         }
-        let json: Value = tokio::select! {
-            _ = ctx.cancelled.cancelled() => {
-                return Err(Error::tool("search_web", "cancelled"));
-            }
-            r = resp.json() => r
-                .map_err(|e| Error::tool("search_web", format!("Search result is not JSON (SearXNG needs format=json enabled): {e}")))?,
-        };
+        let body = Self::read_search_body("search_web", resp).await?;
+        let json: Value = serde_json::from_slice(&body).map_err(|e| {
+            Error::tool(
+                "search_web",
+                format!("Search result is not JSON (SearXNG needs format=json enabled): {e}"),
+            )
+        })?;
         Ok(parse_searx_json(&json))
     }
 }

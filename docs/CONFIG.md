@@ -107,7 +107,9 @@ Anything else fails validation. The envelope key lives in
 - `AGENTS.md` at the project root (walked upward) is injected into the system
   prompt.
 - `.astra/rules/*.md` files are appended as project rules.
-- Skills live under `~/.astra/skills/<name>/SKILL.md`.
+- Skills live under `~/.astra/skills/<name>/SKILL.md`. A project can add its
+  own library at `<project>/.astra/skills/<name>/SKILL.md`; project skills
+  take priority over the user library when names collide.
 
 ## Environment
 

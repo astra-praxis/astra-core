@@ -204,7 +204,7 @@ impl CheckpointStore for InMemoryCheckpointStore {
         if record.id.is_empty() {
             record.id = generate_checkpoint_id();
         }
-        let mut guard = self.records.lock().unwrap();
+        let mut guard = self.records.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let records = &mut guard.records;
         if records.iter().any(|r| r.id == record.id) {
             return Err(Error::Other(format!(
@@ -220,13 +220,13 @@ impl CheckpointStore for InMemoryCheckpointStore {
     }
 
     async fn get(&self, id: &CheckpointId) -> Result<Option<CheckpointRecord>> {
-        let guard = self.records.lock().unwrap();
+        let guard = self.records.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let records = &guard.records;
         Ok(records.iter().find(|r| &r.id == id).cloned())
     }
 
     async fn set_state(&self, id: &CheckpointId, state: CheckpointState) -> Result<()> {
-        let mut guard = self.records.lock().unwrap();
+        let mut guard = self.records.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let records = &mut guard.records;
         let record = records
             .iter_mut()
@@ -237,7 +237,7 @@ impl CheckpointStore for InMemoryCheckpointStore {
     }
 
     async fn list(&self, thread_id: &ThreadId) -> Result<Vec<CheckpointRecord>> {
-        let guard = self.records.lock().unwrap();
+        let guard = self.records.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let records = &guard.records;
         let mut listed: Vec<CheckpointRecord> = records
             .iter()
@@ -249,7 +249,7 @@ impl CheckpointStore for InMemoryCheckpointStore {
     }
 
     async fn delete(&self, id: &CheckpointId) -> Result<()> {
-        let mut guard = self.records.lock().unwrap();
+        let mut guard = self.records.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let records = &mut guard.records;
         if let Some(record) = records.iter_mut().find(|r| &r.id == id) {
             if record.deleted_at.is_none() {
@@ -260,7 +260,7 @@ impl CheckpointStore for InMemoryCheckpointStore {
     }
 
     async fn delete_thread(&self, thread_id: &ThreadId) -> Result<()> {
-        let mut guard = self.records.lock().unwrap();
+        let mut guard = self.records.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let records = &mut guard.records;
         let now = unix_millis_now();
         for record in records.iter_mut() {

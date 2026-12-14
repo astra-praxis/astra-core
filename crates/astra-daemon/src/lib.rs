@@ -176,7 +176,7 @@ pub async fn build_state(config: &AstraConfig, daemon: &DaemonConfig) -> Result<
         }
     };
 
-    let registry = build_registry(daemon.project_root.as_deref());
+    let registry = build_registry(daemon.project_root.as_deref(), &daemon.astra_home);
     // The shared bridge is never used: SessionHub installs a per-session
     // bridge. Deny is the safe placeholder.
     let bridge = Arc::new(astra_permission::AutoBridge(astra_events::Decision::Deny));
@@ -213,14 +213,21 @@ pub async fn build_state(config: &AstraConfig, daemon: &DaemonConfig) -> Result<
     }))
 }
 
-/// Headless tool set: network, tasks, filesystem, docs, shell and background
-/// processes rooted at `project_root` (no desktop-only tools).
-fn build_registry(project_root: Option<&std::path::Path>) -> ToolRegistry {
+/// Headless tool set: network, tasks, filesystem, docs, shell, background
+/// processes and skills (no desktop-only tools).
+fn build_registry(
+    project_root: Option<&std::path::Path>,
+    astra_home: &std::path::Path,
+) -> ToolRegistry {
     let tasks = Arc::new(TaskManager::new(64, None));
     let processes = Arc::new(astra_tools::shell_background::ProcessManager::new());
     let registry =
         astra_tools::net_tools::register_with_search(ToolRegistry::new(), SearchEngine::default());
     let registry = astra_tools::task_tools::register(registry, tasks.clone());
+    // Skill libraries: project `.astra/skills` shadows `<astra_home>/skills`
+    // (same layering as desktop and CLI).
+    let skill_dirs = astra_tools::skill_tools::layered_dirs(project_root, astra_home);
+    let registry = astra_tools::skill_tools::register_dirs(registry, &skill_dirs);
     match project_root {
         Some(root) => {
             let registry = astra_tools::fs_basic::register(registry, root);

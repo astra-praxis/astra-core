@@ -37,6 +37,7 @@ async fn run_pandoc(root: &Path, args: &[&str], tool: &str) -> Result<String> {
             ),
         ),
         astra_process::ProcessError::Spawn { source, .. } => Error::tool(tool, source.to_string()),
+        astra_process::ProcessError::ShellUnavailable { message } => Error::tool(tool, message),
     })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);

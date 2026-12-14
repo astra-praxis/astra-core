@@ -16,16 +16,32 @@
 //!   child `PATH` (so `#!/usr/bin/env …` shebangs and child tools resolve),
 //!   and reports [`ProcessError::NotFound`] (searched locations included)
 //!   distinctly from spawn/exec failures
+//! - [`shell`]: the agent's shell (POSIX sh on unix; pwsh → Windows
+//!   PowerShell 5.1 → explicit error on Windows) and the environment summary
+//!   handed to the model
+//! - [`output`]: incremental UTF-8 decoding with the Windows ANSI code page
+//!   as a per-stream fallback
+//! - [`process_group`]: whole-process-tree termination (unix process group /
+//!   Windows Job Object)
 //!
 //! Only explicit absolute paths may bypass this crate.
 
 pub mod error;
 pub mod launcher;
+pub mod output;
+pub mod process_group;
 pub mod resolver;
+pub mod shell;
 
 pub use error::ProcessError;
 pub use launcher::{command, CommandBuilder};
-pub use resolver::{child_path, enriched_path, find_executable_in_dirs, resolve, ResolvedProgram};
+pub use output::{decode_bytes, OutputDecoder};
+pub use process_group::ProcessGroup;
+pub use resolver::{
+    child_path, enriched_path, fallback_path_dirs, find_executable_in_dirs, resolve,
+    ResolvedProgram,
+};
+pub use shell::{agent_shell, Shell, ShellKind};
 
 /// Windows: GUI 宿主（Tauri 桌面）spawn 控制台子系统程序（`cmd`、`git`、
 /// `node`/MCP server…）时，系统默认会给子进程新建控制台窗口，表现为

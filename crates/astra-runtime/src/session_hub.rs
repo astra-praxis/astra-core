@@ -71,8 +71,10 @@ pub const DEFAULT_TICKET_TTL: Duration = Duration::from_secs(600);
 
 /// Tools that may **never** be remembered for a session. A remote "allow for
 /// session" on a shell has unbounded blast radius (`rm`, `find -delete`,
-/// `sed -i`, …) so it degrades to a single allow and asks again next time.
-const SESSION_ALLOW_DENIED_TOOLS: &[&str] = &["shell_execute"];
+/// `sed -i`, …), and `generate_image` triggers a paid external generation per
+/// call (one remembered allow would silently bill N images), so both degrade
+/// to a single allow and ask again next time.
+const SESSION_ALLOW_DENIED_TOOLS: &[&str] = &["shell_execute", "generate_image"];
 
 // ===== Approval vocabulary =====
 
@@ -830,8 +832,8 @@ impl HubSession {
     }
 
     /// Build the scope an `AllowForSession` decision records. `None` means the
-    /// tool must not be remembered (shell) and the decision degrades to
-    /// `AllowOnce`.
+    /// tool must not be remembered (shell / paid generation) and the decision
+    /// degrades to `AllowOnce`.
     fn allow_scope_for(&self, request: &PermissionRequest) -> Option<SessionAllowScope> {
         if SESSION_ALLOW_DENIED_TOOLS.contains(&request.tool_name.as_str()) {
             return None;
@@ -1743,6 +1745,42 @@ async fn build_session(
     let mut registry: ToolRegistry = inner.runtime.base_registry();
     registry.unregister("ask_user");
     registry = registry.register_arc(Arc::new(AskUserTool::new(question_bridge)));
+
+    // Per-session filesystem state: `FileStateCache` holds read baselines and
+    // per-path locks for stale-write protection. Sharing one cache across
+    // sessions let session B's read/write advance session A's baseline, so A
+    // could silently overwrite B's edit. When the base registry ships the
+    // file tools, rebuild them with a fresh cache rooted at this session's
+    // project root (first-registration-wins would otherwise keep the shared
+    // instances).
+    if let Some(root) = &project_root {
+        if registry.get("read_file").is_some() && registry.get("edit_file").is_some() {
+            let cache = Arc::new(astra_tools::FileStateCache::default());
+            let texts: astra_permission::SharedTextPack =
+                Arc::new(astra_permission::TextPack::default());
+            for name in [
+                "list_files",
+                "read_file",
+                "write_file",
+                "search_files",
+                "find_path",
+                "edit_file",
+                "undo_edit",
+                "copy_path",
+                "move_path",
+                "create_directory",
+            ] {
+                registry.unregister(name);
+            }
+            registry = astra_tools::fs_basic::register_with_cache(
+                registry,
+                root,
+                Arc::clone(&cache),
+                texts.clone(),
+            );
+            registry = astra_tools::fs_tools::register_with_cache(registry, root, cache, texts);
+        }
+    }
 
     let backend = inner.runtime.backend();
     let thread = match (&inner.store, record) {

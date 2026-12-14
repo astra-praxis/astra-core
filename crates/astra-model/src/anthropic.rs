@@ -22,7 +22,7 @@ use crate::image::validate_images;
 use crate::model::{
     Delta, DeltaStream, MessageContent, ModelBackend, ModelCapability, ModelRequest, Role,
 };
-use crate::openai_sse::{format_gateway_error, split_sse_lines, sse_data_of};
+use crate::openai_sse::{format_gateway_error, read_error_body, split_sse_lines, sse_data_of};
 use crate::tool_call::{ToolCall, ToolDefinition};
 use astra_error::{Error, Result};
 
@@ -554,7 +554,7 @@ async fn open_stream(
                 last_err = if has_images {
                     format!("HTTP {status}: image request rejected (response body redacted)")
                 } else {
-                    let body_text = r.text().await.unwrap_or_default();
+                    let body_text = read_error_body(r).await;
                     format_gateway_error(status, &body_text)
                 };
                 if !category.is_retryable() {

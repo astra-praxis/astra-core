@@ -122,7 +122,7 @@ impl MockProvider {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, MockState> {
-        self.state.lock().expect("mock state poisoned")
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
@@ -134,6 +134,14 @@ impl GenerationProvider for MockProvider {
 
     fn descriptor(&self, model_id: &str) -> Option<astra_model::capability::ModelDescriptor> {
         (model_id == self.model_id).then(|| self.descriptor.clone())
+    }
+
+    fn default_model(&self) -> Option<String> {
+        Some(self.model_id.clone())
+    }
+
+    fn model_ids(&self) -> Vec<String> {
+        vec![self.model_id.clone()]
     }
 
     async fn submit(

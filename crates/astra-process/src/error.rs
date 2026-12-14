@@ -18,4 +18,9 @@ pub enum ProcessError {
         #[source]
         source: std::io::Error,
     },
+    /// No usable shell for agent command execution (Windows without
+    /// PowerShell, or an invalid `ASTRA_SHELL` override). The message says
+    /// what was searched and how to override.
+    #[error("{message}")]
+    ShellUnavailable { message: String },
 }

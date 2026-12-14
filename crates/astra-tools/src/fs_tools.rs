@@ -440,8 +440,9 @@ impl AgentTool for SearchFiles {
             })?),
             None => None,
         };
+        // The target directory is the file base; list the first few entries.
+        // `ensure_within_root` already returns the root-joined path.
         let base = ensure_within_root(&self.root, &PathBuf::from(sub))?;
-        let base = self.root.join(&base);
         // path may point to a single file (a common model usage): search only
         // that file
         let single_file = base.is_file();
@@ -559,7 +560,6 @@ impl AgentTool for FindPath {
         let glob = glob::Pattern::new(pattern)
             .map_err(|e| tool_error("find_path", self.texts.fs_invalid_glob(&e.to_string())))?;
         let base = ensure_within_root(&self.root, &PathBuf::from(sub))?;
-        let base = self.root.join(&base);
         // Paths output to the model must be relative to the project root (so
         // they can be fed straight into read_file); no prefix when base == root.
         // Glob matching still uses base-relative paths, so the "* does not
@@ -622,7 +622,13 @@ struct EditSnapshot {
 
 impl EditHistory {
     fn push(&self, key: PathBuf, rel_path: String, content: String) {
-        let mut map = self.snapshots.lock().unwrap();
+        // Recover from a poisoned lock instead of panicking: a panic in one
+        // concurrent tool call must not take down edit_file / undo_edit for
+        // every other session (same policy as FileStateCache/ChangeTracker).
+        let mut map = self
+            .snapshots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let stack = map.entry(key).or_default();
         if stack.len() >= EDIT_SNAPSHOTS_PER_FILE {
             stack.remove(0);
@@ -633,7 +639,7 @@ impl EditHistory {
     fn pop(&self, key: &PathBuf) -> Option<EditSnapshot> {
         self.snapshots
             .lock()
-            .unwrap()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get_mut(key)
             .and_then(|s| s.pop())
     }
@@ -702,7 +708,8 @@ impl AgentTool for EditFile {
         }
 
         let full = ensure_within_root(&self.root, &PathBuf::from(path))?;
-        let target = self.root.join(&full);
+        // `full` is already root-joined; do not join onto self.root again.
+        let target = full;
         // Lock/baseline key is the filesystem identity so the same file reached
         // through different spellings (`..`, symlink dirs, case) shares state.
         let key = identity_key(&target)
@@ -712,6 +719,22 @@ impl AgentTool for EditFile {
         // Serialize validate → match → write for this path so concurrent tool
         // calls cannot interleave their read-modify-write cycles.
         let _guard = self.cache.lock_path(&key).await;
+        // Same ceiling as read_file: never buffer a huge file just to match
+        // old_text (a 500 MB log would OOM a small daemon host).
+        let len = tokio::fs::metadata(&target)
+            .await
+            .map_err(|e| tool_error("edit_file", e.to_string()))?
+            .len();
+        if len > crate::file_state::MAX_TEXT_FILE_BYTES {
+            return Err(tool_error(
+                "edit_file",
+                format!(
+                    "file is too large to edit in place ({} MB > {} MB limit); use shell tools or split the change",
+                    len / 1024 / 1024,
+                    crate::file_state::MAX_TEXT_FILE_BYTES / 1024 / 1024
+                ),
+            ));
+        }
         let content = tokio::fs::read_to_string(&target)
             .await
             .map_err(|e| tool_error("edit_file", e.to_string()))?;
@@ -825,9 +848,13 @@ impl AgentTool for EditFile {
         );
 
         // Artifact carries the whole-file unified diff (accurate for
-        // replace_all too) and the change stats counted from it.
-        let diff = crate::diff::unified_diff(&content, &updated, 3).unwrap_or_default();
-        let (insertions, deletions) = crate::diff::diff_stats(&diff);
+        // replace_all too) plus the untruncated line stats from the change
+        // regions (the rendered diff itself is capped at DIFF_MAX_LINES).
+        let (diff, insertions, deletions) =
+            match crate::diff::unified_diff_with_stats(&content, &updated, 3) {
+                Some(d) => (d.text, d.insertions, d.deletions),
+                None => (String::new(), 0, 0),
+            };
         let mut metadata = json!({
             "mode": "edit",
             "insertions": insertions,
@@ -897,10 +924,27 @@ impl AgentTool for UndoEdit {
     async fn call(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput> {
         let path = arg_path(&args, "undo_edit", "path", &self.texts)?;
         let full = ensure_within_root(&self.root, &path)?;
-        let target = self.root.join(&full);
+        // `full` is already root-joined; do not join onto self.root again.
+        let target = full;
         let key = identity_key(&target)
             .await
             .map_err(|e| tool_error("undo_edit", e.to_string()))?;
+        // Check the ceiling before consuming the undo snapshot: an oversized
+        // file must fail without losing the snapshot.
+        let len = tokio::fs::metadata(&target)
+            .await
+            .map_err(|e| tool_error("undo_edit", e.to_string()))?
+            .len();
+        if len > crate::file_state::MAX_TEXT_FILE_BYTES {
+            return Err(tool_error(
+                "undo_edit",
+                format!(
+                    "file is too large to undo in place ({} MB > {} MB limit)",
+                    len / 1024 / 1024,
+                    crate::file_state::MAX_TEXT_FILE_BYTES / 1024 / 1024
+                ),
+            ));
+        }
 
         let snapshot = self.history.pop(&key).ok_or_else(|| {
             tool_error(
@@ -925,8 +969,11 @@ impl AgentTool for UndoEdit {
             ));
         }
 
-        let diff = crate::diff::unified_diff(&current, &snapshot.content, 3).unwrap_or_default();
-        let (insertions, deletions) = crate::diff::diff_stats(&diff);
+        let (diff, insertions, deletions) =
+            match crate::diff::unified_diff_with_stats(&current, &snapshot.content, 3) {
+                Some(d) => (d.text, d.insertions, d.deletions),
+                None => (String::new(), 0, 0),
+            };
 
         atomic_write(&target, snapshot.content.as_bytes())
             .await
@@ -999,9 +1046,10 @@ impl AgentTool for CopyPath {
     async fn call(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput> {
         let from = arg_path(&args, "copy_path", "from", &self.texts)?;
         let to = arg_path(&args, "copy_path", "to", &self.texts)?;
-        let src = self.root.join(ensure_within_root(&self.root, &from)?);
+        // ensure_within_root returns the root-joined path — use it directly.
+        let src = ensure_within_root(&self.root, &from)?;
         let dst_rel = ensure_within_root(&self.root, &to)?;
-        let dst = self.root.join(&dst_rel);
+        let dst = dst_rel.clone();
 
         if !src.exists() {
             return Err(tool_error(
@@ -1020,19 +1068,31 @@ impl AgentTool for CopyPath {
         // A single-file copy is a known content version: register it so a
         // follow-up edit/write on the copy is protected like any other file.
         if src.is_file() {
-            if let Ok(bytes) = tokio::fs::read(&dst).await {
-                if let Ok(key) = identity_key(&dst).await {
-                    self.cache.record(&key, &bytes);
+            match read_trackable_bytes(&dst).await {
+                Some(bytes) => {
+                    if let Ok(key) = identity_key(&dst).await {
+                        self.cache.record(&key, &bytes);
+                    }
+                    self.cache.track_change(
+                        ctx.run_id.as_deref(),
+                        &dst_rel.to_string_lossy(),
+                        ChangeKind::Created,
+                        "copy_path",
+                        None,
+                        Some(&String::from_utf8_lossy(&bytes)),
+                        Some(&from.to_string_lossy()),
+                    );
                 }
-                self.cache.track_change(
+                // Huge file: the streaming copy succeeded; record provenance only.
+                None => self.cache.track_change(
                     ctx.run_id.as_deref(),
                     &dst_rel.to_string_lossy(),
                     ChangeKind::Created,
                     "copy_path",
                     None,
-                    Some(&String::from_utf8_lossy(&bytes)),
+                    None,
                     Some(&from.to_string_lossy()),
-                );
+                ),
             }
         } else {
             // Directory copy: provenance only, not restorable in v1.
@@ -1066,6 +1126,17 @@ fn arg_path(args: &Value, tool: &str, key: &str, texts: &SharedTextPack) -> Resu
         .and_then(|v| v.as_str())
         .map(PathBuf::from)
         .ok_or_else(|| tool_error(tool, texts.fs_missing_arg(key)))
+}
+
+/// Read a file for baseline/change tracking only when it fits the text
+/// ceiling; larger files are still copied/moved by streaming OS calls but
+/// are never buffered whole in memory.
+async fn read_trackable_bytes(path: &Path) -> Option<Vec<u8>> {
+    let meta = tokio::fs::metadata(path).await.ok()?;
+    if meta.len() > crate::file_state::MAX_TEXT_FILE_BYTES {
+        return None;
+    }
+    tokio::fs::read(path).await.ok()
 }
 
 async fn copy_recursive(src: &Path, dst: &Path) -> Result<()> {
@@ -1139,9 +1210,10 @@ impl AgentTool for MovePath {
     async fn call(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput> {
         let from = arg_path(&args, "move_path", "from", &self.texts)?;
         let to = arg_path(&args, "move_path", "to", &self.texts)?;
-        let src = self.root.join(ensure_within_root(&self.root, &from)?);
+        // ensure_within_root returns the root-joined path — use it directly.
+        let src = ensure_within_root(&self.root, &from)?;
         let dst_rel = ensure_within_root(&self.root, &to)?;
-        let dst = self.root.join(&dst_rel);
+        let dst = dst_rel.clone();
 
         if !src.exists() {
             return Err(tool_error(
@@ -1166,7 +1238,7 @@ impl AgentTool for MovePath {
         // Capture the source content before the rename so the ChangeSet can
         // restore (single files only; directories are provenance-only).
         let src_content = if src.is_file() {
-            tokio::fs::read(&src).await.ok()
+            read_trackable_bytes(&src).await
         } else {
             None
         };
@@ -1182,7 +1254,7 @@ impl AgentTool for MovePath {
             self.cache.remove(&key);
         }
         if src.is_file() {
-            if let Ok(bytes) = tokio::fs::read(&dst).await {
+            if let Some(bytes) = read_trackable_bytes(&dst).await {
                 if let Ok(key) = identity_key(&dst).await {
                     self.cache.record(&key, &bytes);
                 }
@@ -1202,6 +1274,26 @@ impl AgentTool for MovePath {
                     "move_path",
                     None,
                     Some(&String::from_utf8_lossy(&bytes)),
+                    Some(&from.to_string_lossy()),
+                );
+            } else {
+                // Huge file: moved by streaming rename; record provenance only.
+                self.cache.track_change(
+                    ctx.run_id.as_deref(),
+                    &from.to_string_lossy(),
+                    ChangeKind::Deleted,
+                    "move_path",
+                    None,
+                    None,
+                    None,
+                );
+                self.cache.track_change(
+                    ctx.run_id.as_deref(),
+                    &dst_rel.to_string_lossy(),
+                    ChangeKind::Created,
+                    "move_path",
+                    None,
+                    None,
                     Some(&from.to_string_lossy()),
                 );
             }
@@ -1276,7 +1368,7 @@ impl AgentTool for CreateDirectory {
     async fn call(&self, args: Value, _ctx: &ToolContext) -> Result<ToolOutput> {
         let path = arg_path(&args, "create_directory", "path", &self.texts)?;
         let full = ensure_within_root(&self.root, &path)?;
-        tokio::fs::create_dir_all(self.root.join(&full))
+        tokio::fs::create_dir_all(&full)
             .await
             .map_err(|e| tool_error("create_directory", e.to_string()))?;
         Ok(ToolOutput::from(
@@ -1810,6 +1902,26 @@ mod tests {
         );
         undo.call(json!({"path": "a.md"}), &ctx()).await.unwrap();
         assert_eq!(std::fs::read_to_string(root.join("a.md")).unwrap(), "v0\n");
+    }
+
+    /// Regression: a poisoned EditHistory mutex must not cascade-crash every
+    /// subsequent edit_file / undo_edit in the process.
+    #[test]
+    fn edit_history_survives_poisoned_mutex() {
+        let history = test_history();
+        // Poison the mutex: panic while the guard is held.
+        let h = Arc::clone(&history);
+        let _ = std::thread::spawn(move || {
+            let _guard = h.snapshots.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            panic!("simulated panic while holding the edit history lock");
+        })
+        .join();
+        assert!(history.snapshots.is_poisoned(), "lock must be poisoned");
+
+        let key = PathBuf::from("/tmp/astra-poison-test");
+        history.push(key.clone(), "a.md".into(), "v1".into());
+        let snap = history.pop(&key).expect("pop must work after poisoning");
+        assert_eq!(snap.content, "v1");
     }
 
     #[tokio::test]

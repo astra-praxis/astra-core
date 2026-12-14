@@ -113,13 +113,23 @@ impl AgentTool for AskUserTool {
             ));
         }
 
-        // Cancellation takes priority: if the run is cancelled the question is
-        // voided; don't wait for the user's answer
+        // Cancellation and the run deadline take priority: a voided question
+        // or a run that ran out of wall-clock time must not keep waiting on a
+        // user who may be away (headless daemon / scheduled tasks).
         let question = question.to_string();
         let bridge = Arc::clone(&self.bridge);
         let answer = tokio::select! {
             _ = ctx.cancelled.cancelled() => {
                 return Err(Error::tool("ask_user", "task cancelled, question voided"));
+            }
+            _ = wait_for_deadline(ctx.deadline) => {
+                return Err(Error::tool(
+                    "ask_user",
+                    "no answer before the run deadline; the user may be away — \
+                     do not wait for them: continue the task with the most \
+                     conservative reasonable assumption and state that assumption \
+                     in your final answer",
+                ));
             }
             r = bridge.ask(question, options, allow_free_text) => r,
         };
@@ -127,6 +137,15 @@ impl AgentTool for AskUserTool {
             Ok(selected) => Ok(ToolOutput::from(format!("User answer: {selected}"))),
             Err(reason) => Err(Error::tool("ask_user", reason)),
         }
+    }
+}
+
+/// Sleep until the run deadline, or never when there is none (so the select!
+/// branch stays disabled). Deadlines already in the past complete immediately.
+async fn wait_for_deadline(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(instant) => tokio::time::sleep_until(instant).await,
+        None => std::future::pending::<()>().await,
     }
 }
 
@@ -263,5 +282,50 @@ mod tests {
             started.elapsed() < Duration::from_millis(250),
             "cancellation should return immediately without waiting for the bridge"
         );
+    }
+
+    #[tokio::test]
+    async fn deadline_ends_pending_question_with_guidance() {
+        // Unattended run: the user never answers; the run deadline must end
+        // the wait instead of hanging until the whole Run is killed.
+        let tool = AskUserTool::new(Arc::new(DelayedBridge {
+            delay_ms: 5_000,
+            answer: Ok("太迟了".into()),
+        }));
+        let token = CancellationToken::new();
+        let mut c = ctx(token);
+        c.deadline = Some(tokio::time::Instant::now() + Duration::from_millis(80));
+        let started = std::time::Instant::now();
+        let err = tool
+            .call(json!({"question": "选哪个？", "options": ["A", "B"]}), &c)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("deadline"),
+            "deadline message: {err}"
+        );
+        assert!(
+            err.to_string().contains("conservative"),
+            "must tell the model to continue conservatively: {err}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(1_000),
+            "must not wait for the bridge after the deadline"
+        );
+    }
+
+    #[tokio::test]
+    async fn already_expired_deadline_returns_immediately() {
+        let tool = AskUserTool::new(Arc::new(DelayedBridge {
+            delay_ms: 5_000,
+            answer: Ok("too late".into()),
+        }));
+        let mut c = ctx(CancellationToken::new());
+        c.deadline = Some(tokio::time::Instant::now() - Duration::from_secs(1));
+        let err = tool
+            .call(json!({"question": "?", "allow_free_text": true}), &c)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("deadline"));
     }
 }

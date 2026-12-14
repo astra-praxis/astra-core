@@ -51,6 +51,8 @@ pub struct Assembly {
     pub mcp: Option<McpAssembly>,
     /// Absolute workspace root; `None` = file-tool boundary disabled.
     pub project_root: Option<PathBuf>,
+    /// Resolved astra home (config file, skills library, storage bases).
+    pub astra_home: PathBuf,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
 }
@@ -182,6 +184,7 @@ pub async fn assemble(config: &AstraConfig) -> Result<Assembly> {
         policy,
         mcp,
         project_root: config.resolved_workspace_root(),
+        astra_home: config.astra_home.clone(),
         // 采样参数（temperature / max_tokens）由 Runtime 按模型家族接管，
         // 不再由配置文件暴露。
         temperature: None,

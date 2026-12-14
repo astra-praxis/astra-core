@@ -79,7 +79,7 @@ impl GenerateImageTool {
 
 /// Parsed and coerced tool arguments (raw JSON → typed request draft).
 struct ImageArgs {
-    model_id: String,
+    model_id: Option<String>,
     prompt: String,
     count: u32,
     aspect_ratio: Option<String>,
@@ -91,11 +91,16 @@ fn parse_args(args: &Value) -> std::result::Result<ImageArgs, String> {
     let obj = args
         .as_object()
         .ok_or_else(|| "arguments must be a JSON object".to_string())?;
-    let model_id = obj
-        .get("model_id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "missing model_id (string, e.g. \"gpt-image-1\")".to_string())?
-        .to_string();
+    let model_id = match obj.get("model_id") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "model_id must be a non-empty string when provided".to_string())?
+                .to_string(),
+        ),
+    };
     let prompt = obj
         .get("prompt")
         .and_then(Value::as_str)
@@ -176,7 +181,7 @@ impl AgentTool for GenerateImageTool {
         json!({
             "type": "object",
             "properties": {
-                "model_id": { "type": "string", "description": "Image generation model id" },
+                "model_id": { "type": "string", "description": "Optional: image generation model id; omit to use the host-configured default model" },
                 "prompt": { "type": "string", "description": "Image description" },
                 "count": { "type": "integer", "minimum": 1, "maximum": 20,
                            "description": "Number of images (default 1)" },
@@ -187,26 +192,46 @@ impl AgentTool for GenerateImageTool {
                 "reference_asset_ids": { "type": "array", "items": { "type": "string" },
                                          "description": "Stored asset ids used as reference images" }
             },
-            "required": ["model_id", "prompt"]
+            "required": ["prompt"]
         })
     }
 
     async fn call(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput> {
         let parsed = parse_args(&args).map_err(|e| Error::tool("generate_image", e))?;
 
+        // Resolve the model: an explicit argument wins, otherwise the host's
+        // configured default (a single-model host), so the model never has to
+        // guess an id it cannot see.
+        let model_id = match parsed
+            .model_id
+            .clone()
+            .or_else(|| self.provider.default_model())
+        {
+            Some(id) => id,
+            None => {
+                return Err(Error::tool(
+                    "generate_image",
+                    "missing model_id and the host has no default image model configured; pass model_id explicitly",
+                ));
+            }
+        };
+
         // Descriptor lookup is local: unknown models never reach the network.
-        let Some(descriptor) = self.provider.descriptor(&parsed.model_id) else {
+        let Some(descriptor) = self.provider.descriptor(&model_id) else {
+            let available = self.provider.model_ids();
+            let suffix = if available.is_empty() {
+                String::new()
+            } else {
+                format!(" (available: {})", available.join(", "))
+            };
             return Err(Error::tool(
                 "generate_image",
-                format!(
-                    "unknown model '{}': no descriptor declared",
-                    parsed.model_id
-                ),
+                format!("unknown model '{model_id}': no descriptor declared{suffix}"),
             ));
         };
 
         let request = GenerationRequest {
-            model_id: parsed.model_id.clone(),
+            model_id: model_id.clone(),
             operation: OperationKind::ImageGeneration,
             prompt: parsed.prompt.clone(),
             inputs: parsed
@@ -237,7 +262,7 @@ impl AgentTool for GenerateImageTool {
         let summary_prompt: String = parsed.prompt.chars().take(SUMMARY_PROMPT_CHARS).collect();
         let summary = format!(
             "generate {} image(s) with model '{}' (paid external call): {summary_prompt}",
-            parsed.count, parsed.model_id
+            parsed.count, model_id
         );
         if ctx.request_permission("generate_image", summary).await
             == astra_permission::Decision::Deny
@@ -263,7 +288,7 @@ impl AgentTool for GenerateImageTool {
                 run_id: String::new(),
                 source: TaskSource::Generation {
                     session_id: self.session_id.clone(),
-                    model_id: parsed.model_id.clone(),
+                    model_id: model_id.clone(),
                     operation: OperationKind::ImageGeneration.as_str().to_string(),
                     request_ref: client_request_id,
                 },
@@ -274,7 +299,7 @@ impl AgentTool for GenerateImageTool {
         Ok(ToolOutput::from(format!(
             "image generation task {} submitted (model {}, {} image(s)); \
              poll with task_status, fetch with task_result when terminal",
-            view.id.0, parsed.model_id, parsed.count
+            view.id.0, model_id, parsed.count
         )))
     }
 }
@@ -552,13 +577,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn missing_model_id_uses_provider_default() {
+        let f = setup().await;
+        let out = f
+            .tool
+            .call(
+                json!({ "prompt": "a quiet harbor", "count": 1 }),
+                &ctx(Decision::Allow),
+            )
+            .await
+            .expect("default model resolves");
+        assert!(out.content.contains("mock-image"), "{}", out.content);
+    }
+
+    #[tokio::test]
     async fn malformed_arguments_are_tool_errors() {
         let f = setup().await;
         let err = f
             .tool
-            .call(json!({ "prompt": "no model" }), &ctx(Decision::Allow))
+            .call(
+                json!({ "model_id": 5, "prompt": "x" }),
+                &ctx(Decision::Allow),
+            )
             .await
-            .expect_err("missing model");
+            .expect_err("non-string model_id");
         assert!(err.to_string().contains("model_id"));
         let err = f
             .tool

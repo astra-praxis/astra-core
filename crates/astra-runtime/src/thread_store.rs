@@ -188,7 +188,7 @@ impl ThreadStore for InMemoryThreadStore {
         if record.id.is_empty() {
             record.id = generate_thread_id();
         }
-        let mut threads = self.threads.write().unwrap();
+        let mut threads = self.threads.write().unwrap_or_else(|poisoned| poisoned.into_inner());
         if threads.contains_key(&record.id) {
             return Err(Error::Other(format!(
                 "thread already exists: {}",
@@ -210,12 +210,12 @@ impl ThreadStore for InMemoryThreadStore {
     }
 
     async fn get(&self, id: &ThreadId) -> Result<Option<ThreadRecord>> {
-        let threads = self.threads.read().unwrap();
+        let threads = self.threads.read().unwrap_or_else(|poisoned| poisoned.into_inner());
         Ok(threads.get(id).and_then(|t| t.record.clone()))
     }
 
     async fn update(&self, record: ThreadRecord) -> Result<()> {
-        let mut threads = self.threads.write().unwrap();
+        let mut threads = self.threads.write().unwrap_or_else(|poisoned| poisoned.into_inner());
         let stored = threads
             .get_mut(&record.id)
             .ok_or_else(|| Error::NotFound(format!("thread: {}", record.id)))?;
@@ -239,7 +239,7 @@ impl ThreadStore for InMemoryThreadStore {
         thread_id: &ThreadId,
         message: ChatMessage,
     ) -> Result<MessageRecord> {
-        let mut threads = self.threads.write().unwrap();
+        let mut threads = self.threads.write().unwrap_or_else(|poisoned| poisoned.into_inner());
         let stored = threads
             .get_mut(thread_id)
             .ok_or_else(|| Error::NotFound(format!("thread: {thread_id}")))?;
@@ -262,7 +262,7 @@ impl ThreadStore for InMemoryThreadStore {
     }
 
     async fn messages(&self, thread_id: &ThreadId) -> Result<Vec<MessageRecord>> {
-        let threads = self.threads.read().unwrap();
+        let threads = self.threads.read().unwrap_or_else(|poisoned| poisoned.into_inner());
         let stored = threads
             .get(thread_id)
             .ok_or_else(|| Error::NotFound(format!("thread: {thread_id}")))?;
@@ -270,7 +270,7 @@ impl ThreadStore for InMemoryThreadStore {
     }
 
     async fn rewind_messages_to(&self, thread_id: &ThreadId, seq: u64) -> Result<()> {
-        let mut threads = self.threads.write().unwrap();
+        let mut threads = self.threads.write().unwrap_or_else(|poisoned| poisoned.into_inner());
         let stored = threads
             .get_mut(thread_id)
             .ok_or_else(|| Error::NotFound(format!("thread: {thread_id}")))?;
@@ -288,12 +288,12 @@ impl ThreadStore for InMemoryThreadStore {
 
     async fn delete(&self, id: &ThreadId) -> Result<()> {
         // Idempotent by contract: a missing id is not an error.
-        self.threads.write().unwrap().remove(id);
+        self.threads.write().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(id);
         Ok(())
     }
 
     async fn list(&self, query: ThreadQuery) -> Result<Vec<ThreadRecord>> {
-        let threads = self.threads.read().unwrap();
+        let threads = self.threads.read().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut records: Vec<ThreadRecord> = threads
             .values()
             .filter_map(|t| t.record.clone())

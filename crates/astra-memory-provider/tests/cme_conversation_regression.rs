@@ -57,7 +57,7 @@ impl MemoryExtractor for QueueExtractor {
         thread_id: &str,
         _messages: &[ConversationMessage],
     ) -> CmeResult<Vec<MemoryCandidate>> {
-        let drained: Vec<MemoryCandidate> = self.queue.lock().unwrap().drain(..).collect();
+        let drained: Vec<MemoryCandidate> = self.queue.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).drain(..).collect();
         Ok(drained
             .into_iter()
             .map(|mut c| {
@@ -281,7 +281,7 @@ async fn new_fact_supersedes_old_which_leaves_current_set() {
         kind: RelationKind::Supersedes,
         confidence: 0.9,
     });
-    queue.lock().unwrap().push(new_candidate);
+    queue.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(new_candidate);
     converse(
         &engine,
         "session-d",

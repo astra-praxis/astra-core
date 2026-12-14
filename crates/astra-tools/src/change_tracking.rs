@@ -25,7 +25,7 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
-use crate::file_state::atomic_write;
+use crate::file_state::{atomic_write_sync, MAX_TEXT_FILE_BYTES};
 
 /// Safety ceiling per Run: beyond this the record is dropped (with a warn)
 /// instead of growing without bound. The card shows a partial summary.
@@ -204,14 +204,13 @@ impl ChangeTracker {
             return;
         }
         let (b, a) = (before, after);
-        let diff =
-            crate::diff::unified_diff(b.unwrap_or(""), a.unwrap_or(""), 0).unwrap_or_default();
-        let (insertions, deletions) = if diff.is_empty() {
-            (0, 0)
-        } else {
-            let (i, d) = crate::diff::diff_stats(&diff);
-            (i as u32, d as u32)
-        };
+        // Count from the untruncated change regions (the rendered diff is
+        // capped at DIFF_MAX_LINES; recounting it distorted large edits).
+        let (insertions, deletions) =
+            match crate::diff::unified_diff_with_stats(b.unwrap_or(""), a.unwrap_or(""), 0) {
+                Some(d) => (d.insertions as u32, d.deletions as u32),
+                None => (0, 0),
+            };
         let before_ref = before.and_then(|content| self.store_snapshot(content));
         let after_hash = after.map(|content| hash_hex(content.as_bytes()));
         let mut inner = match self.inner.lock() {
@@ -382,17 +381,26 @@ impl ChangeTracker {
             // Creation without a snapshot: diff from empty
             None => String::new(),
         };
-        let current = match std::fs::read(root.join(rel_path)) {
+        let current_path = root.join(rel_path);
+        // Refuse to buffer a huge file whole just to build the diff.
+        if let Ok(meta) = std::fs::metadata(&current_path) {
+            if meta.len() > MAX_TEXT_FILE_BYTES {
+                return Err(format!(
+                    "file too large to diff ({} MB > {} MB limit)",
+                    meta.len() / 1024 / 1024,
+                    MAX_TEXT_FILE_BYTES / 1024 / 1024
+                ));
+            }
+        }
+        let current = match std::fs::read(&current_path) {
             Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
             Err(_) => String::new(),
         };
-        let diff = crate::diff::unified_diff(&before, &current, 3).unwrap_or_default();
-        let (insertions, deletions) = if diff.is_empty() {
-            (0, 0)
-        } else {
-            let (i, d) = crate::diff::diff_stats(&diff);
-            (i as u32, d as u32)
-        };
+        let (diff, insertions, deletions) =
+            match crate::diff::unified_diff_with_stats(&before, &current, 3) {
+                Some(d) => (d.text, d.insertions as u32, d.deletions as u32),
+                None => (String::new(), 0, 0),
+            };
         Ok(FileDiff {
             path: rel_path.to_owned(),
             diff,
@@ -405,6 +413,12 @@ impl ChangeTracker {
     /// Guard: current content must match the recorded after-hash, otherwise
     /// the file was touched after the change and restore is refused unless
     /// `force`. Relative paths are re-validated against the project root.
+    ///
+    /// Synchronous (blocking filesystem I/O). It deliberately never enters a
+    /// Tokio runtime: the old `Handle::block_on(atomic_write(..))` branch
+    /// blocked a runtime worker thread and panicked when called from an async
+    /// context. Callers running on a runtime should wrap this in
+    /// `spawn_blocking` (the Tauri host does).
     pub fn restore(
         &self,
         root: &Path,
@@ -461,6 +475,18 @@ impl ChangeTracker {
                         });
                         continue;
                     };
+                    if let Ok(meta) = std::fs::metadata(&target) {
+                        if meta.len() > MAX_TEXT_FILE_BYTES {
+                            outcome.conflicts.push(RestoreConflict {
+                                path: rel,
+                                reason: format!(
+                                    "文件过大（{} MB），无法校验恢复",
+                                    meta.len() / 1024 / 1024
+                                ),
+                            });
+                            continue;
+                        }
+                    }
                     let current = std::fs::read(&target).unwrap_or_default();
                     if let Some(hash) = &record.after_hash {
                         if hash_hex(&current) != *hash && !force {
@@ -474,15 +500,7 @@ impl ChangeTracker {
                     if let Some(parent) = target.parent() {
                         let _ = std::fs::create_dir_all(parent);
                     }
-                    match tokio::runtime::Handle::try_current() {
-                        Ok(handle) => handle
-                            .block_on(atomic_write(&target, before.as_bytes()))
-                            .map_err(|e| e.to_string())?,
-                        // No async runtime (synchronous test/host path): plain write
-                        Err(_) => {
-                            std::fs::write(&target, before.as_bytes()).map_err(|e| e.to_string())?
-                        }
-                    }
+                    atomic_write_sync(&target, before.as_bytes()).map_err(|e| e.to_string())?;
                     outcome.restored.push(RestoredFile {
                         path: rel,
                         action: "restored",
@@ -495,6 +513,18 @@ impl ChangeTracker {
                             action: "restored",
                         });
                         continue;
+                    }
+                    if let Ok(meta) = std::fs::metadata(&target) {
+                        if meta.len() > MAX_TEXT_FILE_BYTES {
+                            outcome.conflicts.push(RestoreConflict {
+                                path: rel,
+                                reason: format!(
+                                    "文件过大（{} MB），无法校验恢复",
+                                    meta.len() / 1024 / 1024
+                                ),
+                            });
+                            continue;
+                        }
                     }
                     let current = std::fs::read(&target).unwrap_or_default();
                     if let Some(hash) = &record.after_hash {
@@ -542,14 +572,7 @@ impl ChangeTracker {
                     if let Some(parent) = target.parent() {
                         let _ = std::fs::create_dir_all(parent);
                     }
-                    match tokio::runtime::Handle::try_current() {
-                        Ok(handle) => handle
-                            .block_on(atomic_write(&target, before.as_bytes()))
-                            .map_err(|e| e.to_string())?,
-                        Err(_) => {
-                            std::fs::write(&target, before.as_bytes()).map_err(|e| e.to_string())?
-                        }
-                    }
+                    atomic_write_sync(&target, before.as_bytes()).map_err(|e| e.to_string())?;
                     outcome.restored.push(RestoredFile {
                         path: rel,
                         action: "recreated",
@@ -804,6 +827,33 @@ mod tests {
             .unwrap();
         assert_eq!(out.conflicts.len(), 1);
         assert!(out.conflicts[0].reason.contains("路径不在项目内"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Regression: restore must not nest `Handle::block_on` when a Tokio
+    /// runtime is current — that blocked a worker thread and panicked with
+    /// "Cannot start a runtime from within a runtime" inside async callers.
+    #[tokio::test]
+    async fn restore_succeeds_inside_tokio_runtime() {
+        let (t, _dir) = tracker("restore-runtime");
+        let root = root("restore-runtime");
+        t.record(
+            "r1",
+            "a.txt",
+            ChangeKind::Modified,
+            "edit_file",
+            Some("before"),
+            Some("after"),
+            None,
+        );
+        std::fs::write(root.join("a.txt"), "after").unwrap();
+        // Direct call from an async test: previously hit the block_on branch.
+        let out = t.restore(&root, "r1", &["a.txt".into()], false).unwrap();
+        assert!(out.conflicts.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.txt")).unwrap(),
+            "before"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

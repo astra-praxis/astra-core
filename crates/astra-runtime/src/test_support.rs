@@ -98,7 +98,7 @@ impl ModelBackend for SystemCaptureBackend {
     }
 
     async fn stream_completion(&self, req: ModelRequest) -> Result<DeltaStream> {
-        self.systems.lock().unwrap().push(req.system.clone());
+        self.systems.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(req.system.clone());
         self.inner.stream_completion(req).await
     }
 }
@@ -126,7 +126,7 @@ impl ModelBackend for RequestCaptureBackend {
     }
 
     async fn stream_completion(&self, req: ModelRequest) -> Result<DeltaStream> {
-        self.requests.lock().unwrap().push(req.clone());
+        self.requests.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(req.clone());
         self.inner.stream_completion(req).await
     }
 }
@@ -170,7 +170,7 @@ impl EchoTool {
     /// Full log of received arguments (in call order)
     #[allow(dead_code)]
     pub fn recorded(&self) -> Vec<String> {
-        self.log.lock().unwrap().clone()
+        self.log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
     }
 }
 
@@ -196,7 +196,7 @@ impl AgentTool for EchoTool {
         astra_tools::ToolRisk::Low
     }
     async fn call(&self, args: Value, _ctx: &ToolContext) -> Result<ToolOutput> {
-        self.log.lock().unwrap().push(args.to_string());
+        self.log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(args.to_string());
         match &self.output {
             Ok(s) => Ok(ToolOutput::from(s.clone())),
             Err(e) => Err(Error::Tool {

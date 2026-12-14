@@ -22,7 +22,10 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 /// Fallback `PATH` for children when the host process itself has none.
-/// Covers the common tool locations on macOS/Linux GUI launches.
+/// Covers the common tool locations **on macOS/Linux**; Windows builds its
+/// fallback list from environment variables instead (see
+/// [`fallback_path_dirs`]) because `:`-separated unix paths are meaningless
+/// there.
 pub const FALLBACK_PATH: &str = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin";
 
 const SHELL_RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -86,7 +89,7 @@ pub async fn resolve(program: &str) -> ResolvedProgram {
     if program.contains('/') || program.contains('\\') {
         return ResolvedProgram::as_is(program);
     }
-    if let Some(cached) = resolved_cache().lock().unwrap().get(program).cloned() {
+    if let Some(cached) = resolved_cache().lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(program).cloned() {
         return cached.unwrap_or_else(|| ResolvedProgram::as_is(program));
     }
     let host_dirs = host_search_dirs();
@@ -135,7 +138,7 @@ pub fn resolve_sync(program: &str) -> ResolvedProgram {
     if program.contains('/') || program.contains('\\') {
         return ResolvedProgram::as_is(program);
     }
-    if let Some(cached) = resolved_cache_sync().lock().unwrap().get(program).cloned() {
+    if let Some(cached) = resolved_cache_sync().lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(program).cloned() {
         return cached;
     }
     let found = find_executable_in_dirs(program, &host_search_dirs())
@@ -353,9 +356,16 @@ async fn shell_resolve_with(shell: &str, program: &str, interactive: bool) -> Op
 /// lives only in interactive rc files). Only stable, non-session paths are
 /// listed — fnm's per-shell `fnm_multishells` dirs are deliberately avoided.
 pub fn shim_dir_candidates() -> Vec<std::path::PathBuf> {
-    match home_dir() {
-        Some(home) => shim_dir_candidates_with(&home),
-        None => Vec::new(),
+    #[cfg(unix)]
+    {
+        match home_dir() {
+            Some(home) => shim_dir_candidates_with(&home),
+            None => Vec::new(),
+        }
+    }
+    #[cfg(windows)]
+    {
+        windows_shim_dirs(&WindowsEnv::from_env())
     }
 }
 
@@ -367,31 +377,63 @@ fn home_dir() -> Option<std::path::PathBuf> {
         .map(std::path::PathBuf::from)
 }
 
+/// Unix version-manager shim dirs (fnm/nvm/asdf/pnpm/volta). Windows uses
+/// [`windows_shim_dirs`] instead.
+#[cfg(unix)]
 fn shim_dir_candidates_with(home: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut dirs = vec![
         home.join(".local/share/fnm/aliases/default/bin"),
+        // Older fnm installs (macOS) and the pnpm global home.
+        home.join("Library/fnm/aliases/default/bin"),
         home.join(".volta/bin"),
         home.join(".asdf/shims"),
         home.join(".local/share/pnpm"),
+        home.join("Library/pnpm"),
+        home.join(".npm-global/bin"),
         home.join(".cargo/bin"),
         home.join(".local/bin"),
     ];
+    // fnm also publishes each version under node-versions; add every version
+    // (sorted) as a fallback for hosts where the default alias is missing.
+    for base in [
+        home.join(".local/share/fnm/node-versions"),
+        home.join("Library/fnm/node-versions"),
+    ] {
+        let mut versions = child_dirs_sorted(&base);
+        versions.sort_by_key(|p| node_version_key(p));
+        for v in versions {
+            dirs.push(v.join("installation/bin"));
+        }
+    }
     // nvm keeps one bin dir per installed version; prefer the highest
     // version present (numeric-aware: lexical order would rank v9 over
     // v20). Good enough for a spawn fallback.
     let nvm_root = home.join(".nvm/versions/node");
-    if let Ok(entries) = std::fs::read_dir(&nvm_root) {
-        let mut versions: Vec<_> = entries
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.is_dir())
-            .collect();
-        versions.sort_by_key(|p| node_version_key(p));
-        if let Some(latest) = versions.pop() {
-            dirs.push(latest.join("bin"));
+    if let Some(latest) = child_dirs_sorted(&nvm_root)
+        .into_iter()
+        .max_by_key(|p| node_version_key(p))
+    {
+        dirs.push(latest.join("bin"));
+    }
+    // User-configured nvm dir (NVM_DIR) wins over the default location.
+    if let Some(nvm_dir) = std::env::var_os("NVM_DIR") {
+        for v in child_dirs_sorted(&std::path::PathBuf::from(nvm_dir).join("versions/node")) {
+            dirs.push(v.join("bin"));
         }
     }
     dirs
+}
+
+/// Direct child directories of `root`, unsorted.
+fn child_dirs_sorted(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect()
 }
 
 /// Numeric sort key for an nvm version dir name (`v20.11.0`): each dot
@@ -408,22 +450,160 @@ fn node_version_key(path: &std::path::Path) -> Vec<u64> {
         .collect()
 }
 
+// ===== Windows environment-derived dirs (P0-5) =====
+
+/// Windows locations that matter for resolving tools. Kept as a plain data
+/// struct (populated from env vars) so the dir-list builders are pure and
+/// unit-testable on any platform.
+#[derive(Debug, Default, Clone)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) struct WindowsEnv {
+    pub home: Option<std::path::PathBuf>,
+    pub appdata: Option<std::path::PathBuf>,
+    pub localappdata: Option<std::path::PathBuf>,
+    pub programfiles: Option<std::path::PathBuf>,
+    pub programfiles_x86: Option<std::path::PathBuf>,
+    pub system_root: Option<std::path::PathBuf>,
+}
+
+impl WindowsEnv {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn from_env() -> Self {
+        let var = |name: &str| std::env::var_os(name).map(std::path::PathBuf::from);
+        Self {
+            home: home_dir(),
+            appdata: var("APPDATA"),
+            localappdata: var("LOCALAPPDATA"),
+            programfiles: var("ProgramFiles"),
+            programfiles_x86: var("ProgramFiles(x86)"),
+            system_root: var("SystemRoot"),
+        }
+    }
+}
+
+/// Default search dirs for Windows when the host `PATH` is missing/empty.
+/// Covers the standard install locations of PowerShell, Node.js (including
+/// nvm-windows' `Program Files\nodejs` symlink), npm/pnpm, Volta, fnm,
+/// Python (per-version dirs + `Scripts`) and Git.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn windows_fallback_dirs(env: &WindowsEnv) -> Vec<std::path::PathBuf> {
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(w) = &env.system_root {
+        dirs.push(w.join("System32"));
+        // powershell.exe lives here; also the readable location for its
+        // version probe when PATH is empty.
+        dirs.push(w.join("System32").join("WindowsPowerShell").join("v1.0"));
+        dirs.push(w.clone());
+    }
+    if let Some(pf) = &env.programfiles {
+        dirs.push(pf.join("PowerShell").join("7"));
+        dirs.push(pf.join("nodejs"));
+        dirs.push(pf.join("Git").join("cmd"));
+        dirs.push(pf.join("Git").join("bin"));
+    }
+    if let Some(pf86) = &env.programfiles_x86 {
+        dirs.push(pf86.join("Git").join("cmd"));
+    }
+    if let Some(roaming) = &env.appdata {
+        dirs.push(roaming.join("npm"));
+        // fnm's data dir on Windows is %APPDATA%\fnm.
+        dirs.push(roaming.join("fnm"));
+    }
+    if let Some(local) = &env.localappdata {
+        dirs.push(local.join("pnpm"));
+        dirs.push(local.join("Volta").join("bin"));
+        dirs.push(local.join("Microsoft").join("WindowsApps"));
+        dirs.push(local.join("Programs").join("Git").join("cmd"));
+        dirs.push(local.join("Programs").join("Python").join("Launcher"));
+        dirs.extend(python_version_dirs(&local.join("Programs").join("Python")));
+    }
+    if let Some(home) = &env.home {
+        dirs.push(home.join(".cargo").join("bin"));
+        dirs.push(home.join("scoop").join("shims"));
+        dirs.push(home.join(".local").join("bin"));
+    }
+    dirs
+}
+
+/// `%LOCALAPPDATA%\Programs\Python\Python3xx` (+ its `Scripts`), highest
+/// version first so the newest interpreter wins the fallback lookup.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn python_version_dirs(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut versions: Vec<std::path::PathBuf> = child_dirs_sorted(root)
+        .into_iter()
+        .filter(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().starts_with("Python"))
+                .unwrap_or(false)
+        })
+        .collect();
+    versions.sort_by_key(|p| node_version_key(p));
+    versions.reverse();
+    let mut dirs = Vec::new();
+    for dir in versions {
+        dirs.push(dir.join("Scripts"));
+        dirs.push(dir);
+    }
+    dirs
+}
+
+/// Version-manager shim dirs on Windows (replaces the unix list, whose
+/// `~/.local/share/fnm`-style layouts do not exist there).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn windows_shim_dirs(env: &WindowsEnv) -> Vec<std::path::PathBuf> {
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(home) = &env.home {
+        dirs.push(home.join(".cargo").join("bin"));
+        dirs.push(home.join("scoop").join("shims"));
+        dirs.push(home.join(".local").join("bin"));
+    }
+    if let Some(roaming) = &env.appdata {
+        dirs.push(roaming.join("npm"));
+        // nvm-windows keeps one dir per version directly under %APPDATA%\nvm
+        // (node.exe lives in the version dir, no bin/ subdir). Prefer the
+        // highest version, like the unix nvm handling.
+        let nvm_root = roaming.join("nvm");
+        let mut versions = child_dirs_sorted(&nvm_root);
+        versions.sort_by_key(|p| node_version_key(p));
+        if let Some(latest) = versions.pop() {
+            dirs.push(latest);
+        }
+    }
+    if let Some(local) = &env.localappdata {
+        dirs.push(local.join("pnpm"));
+        dirs.push(local.join("Volta").join("bin"));
+    }
+    dirs
+}
+
 // ===== Child PATH construction =====
 
+/// Platform fallback dirs: the unix constant on macOS/Linux, environment-
+/// derived Windows locations on Windows.
+pub fn fallback_path_dirs() -> Vec<std::path::PathBuf> {
+    #[cfg(unix)]
+    {
+        std::env::split_paths(FALLBACK_PATH).collect()
+    }
+    #[cfg(windows)]
+    {
+        windows_fallback_dirs(&WindowsEnv::from_env())
+    }
+}
+
 /// Child `PATH` value: the resolved binary's dir (if any) leads, then the
-/// host `PATH` (or [`FALLBACK_PATH`] when the host has none). Shared by the
-/// launcher and by spawn paths that need full env control (astra-mcp D10
+/// host `PATH` (or [`fallback_path_dirs`] when the host has none). Shared by
+/// the launcher and by spawn paths that need full env control (astra-mcp D10
 /// whitelist).
 pub fn child_path(path_prepend: Option<&std::path::Path>) -> std::ffi::OsString {
     let mut dirs: Vec<std::path::PathBuf> = Vec::new();
     if let Some(dir) = path_prepend {
         dirs.push(dir.to_path_buf());
     }
-    dirs.extend(std::env::split_paths(
-        std::env::var_os("PATH")
-            .as_deref()
-            .unwrap_or_else(|| std::ffi::OsStr::new(FALLBACK_PATH)),
-    ));
+    match std::env::var_os("PATH") {
+        Some(p) if !p.is_empty() => dirs.extend(std::env::split_paths(&p)),
+        _ => dirs.extend(fallback_path_dirs()),
+    }
     std::env::join_paths(&dirs).unwrap_or_else(|_| {
         dirs.first()
             .map(|d| d.as_os_str().to_owned())
@@ -432,20 +612,26 @@ pub fn child_path(path_prepend: Option<&std::path::Path>) -> std::ffi::OsString 
 }
 
 /// Fully enriched child `PATH`: version-manager shim dirs + fallback dirs
-/// lead, then the host `PATH` (or [`FALLBACK_PATH`]). For spawn paths that
-/// run user commands through a shell — the shell's own lookup (`pandoc`,
-/// `npx`, …) happens against this list, so GUI-launched hosts get the same
-/// toolset the user's terminal has.
+/// lead, then the host `PATH`. For spawn paths that run user commands through
+/// a shell — the shell's own lookup (`pandoc`, `npx`, …) happens against this
+/// list, so GUI-launched hosts get the same toolset the user's terminal has.
 pub fn enriched_path() -> std::ffi::OsString {
     let mut dirs: Vec<std::path::PathBuf> = Vec::new();
     dirs.extend(shim_dir_candidates());
-    dirs.extend(std::env::split_paths(std::ffi::OsStr::new(FALLBACK_PATH)));
-    dirs.extend(std::env::split_paths(
-        std::env::var_os("PATH").as_deref().unwrap_or_default(),
-    ));
+    dirs.extend(fallback_path_dirs());
+    if let Some(host_path) = std::env::var_os("PATH") {
+        if !host_path.is_empty() {
+            dirs.extend(std::env::split_paths(&host_path));
+        }
+    }
     let mut seen = std::collections::HashSet::new();
     dirs.retain(|d| seen.insert(d.clone()));
-    std::env::join_paths(&dirs).unwrap_or_else(|_| std::ffi::OsString::from(FALLBACK_PATH))
+    std::env::join_paths(&dirs).unwrap_or_else(|_| {
+        // Never return an empty PATH: an empty value breaks every child
+        // spawn (posix_spawnp lookup fails) far from the actual cause.
+        let fallback = fallback_path_dirs();
+        std::env::join_paths(&fallback).unwrap_or_default()
+    })
 }
 
 #[cfg(test)]
@@ -658,6 +844,7 @@ mod tests {
 
     // -- shim_dir_candidates -------------------------------------------------
 
+    #[cfg(unix)]
     #[test]
     fn shim_dir_candidates_finds_fnm_default_alias() {
         let home = tempfile::tempdir().unwrap();
@@ -674,6 +861,7 @@ mod tests {
         assert_eq!(find_executable_in_dirs("npx", &dirs), Some(npx));
     }
 
+    #[cfg(unix)]
     #[test]
     fn shim_dir_candidates_picks_highest_nvm_version() {
         let home = tempfile::tempdir().unwrap();
@@ -768,5 +956,82 @@ mod tests {
         let parts: Vec<_> = std::env::split_paths(&path).collect();
         assert!(parts.contains(&std::path::PathBuf::from("/opt/homebrew/bin")));
         assert!(parts.contains(&std::path::PathBuf::from("/usr/bin")));
+    }
+
+    // -- windows dir builders (pure, runnable on any platform) -------------
+
+    fn sample_windows_env(home: &std::path::Path) -> WindowsEnv {
+        WindowsEnv {
+            home: Some(home.to_path_buf()),
+            appdata: Some(home.join("AppData/Roaming")),
+            localappdata: Some(home.join("AppData/Local")),
+            programfiles: Some(home.join("Program Files")),
+            programfiles_x86: Some(home.join("Program Files (x86)")),
+            system_root: Some(home.join("Windows")),
+        }
+    }
+
+    #[test]
+    fn windows_fallback_dirs_cover_common_toolchains() {
+        let home = tempfile::tempdir().unwrap();
+        let env = sample_windows_env(home.path());
+        let dirs = windows_fallback_dirs(&env);
+
+        // PowerShell (both editions), Node.js, npm, pnpm, Volta, Git, Python
+        // launcher, System32 and the PowerShell 5.1 dir.
+        assert!(dirs.contains(&home.path().join("Windows/System32")));
+        assert!(dirs.contains(&home.path().join("Windows/System32/WindowsPowerShell/v1.0")));
+        assert!(dirs.contains(&home.path().join("Program Files/PowerShell/7")));
+        assert!(dirs.contains(&home.path().join("Program Files/nodejs")));
+        assert!(dirs.contains(&home.path().join("Program Files/Git/cmd")));
+        assert!(dirs.contains(&home.path().join("AppData/Roaming/npm")));
+        assert!(dirs.contains(&home.path().join("AppData/Local/pnpm")));
+        assert!(dirs.contains(&home.path().join("AppData/Local/Volta/bin")));
+        assert!(dirs.contains(&home.path().join("AppData/Local/Programs/Python/Launcher")));
+    }
+
+    #[test]
+    fn windows_fallback_finds_python_versions_highest_first() {
+        let home = tempfile::tempdir().unwrap();
+        let py_root = home.path().join("AppData/Local/Programs/Python");
+        for v in ["Python39", "Python312", "Python311"] {
+            std::fs::create_dir_all(py_root.join(v).join("Scripts")).unwrap();
+        }
+        let env = sample_windows_env(home.path());
+        let dirs = windows_fallback_dirs(&env);
+        let idx_312 = dirs
+            .iter()
+            .position(|d| d.ends_with("Python312/Scripts"))
+            .expect("Python312 Scripts present");
+        let idx_311 = dirs
+            .iter()
+            .position(|d| d.ends_with("Python311/Scripts"))
+            .expect("Python311 Scripts present");
+        assert!(idx_312 < idx_311, "newest Python must come first: {dirs:?}");
+    }
+
+    #[test]
+    fn windows_shim_dirs_pick_highest_nvm_windows_version() {
+        let home = tempfile::tempdir().unwrap();
+        let nvm = home.path().join("AppData/Roaming/nvm");
+        for v in ["v18.0.0", "v9.0.0", "v20.11.0"] {
+            std::fs::create_dir_all(nvm.join(v)).unwrap();
+        }
+        let env = sample_windows_env(home.path());
+        let dirs = windows_shim_dirs(&env);
+        assert!(
+            dirs.contains(&nvm.join("v20.11.0")),
+            "numeric-aware nvm-windows selection: {dirs:?}"
+        );
+        assert!(!dirs.contains(&nvm.join("v9.0.0")));
+    }
+
+    #[test]
+    fn fallback_path_dirs_join_and_split_roundtrip() {
+        let dirs = fallback_path_dirs();
+        assert!(!dirs.is_empty(), "fallback dirs must never be empty");
+        let joined = std::env::join_paths(&dirs).expect("joinable");
+        let back: Vec<_> = std::env::split_paths(&joined).collect();
+        assert_eq!(back, dirs);
     }
 }

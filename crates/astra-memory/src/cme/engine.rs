@@ -132,7 +132,7 @@ impl<S: MemoryStore> MemoryEngine<S> {
 
     /// Register new messages. Light: no store access, no model, no I/O.
     pub fn ingest(&self, thread_id: &str, messages: Vec<ConversationMessage>) {
-        let mut pending = self.pending.lock().expect("engine pending poisoned");
+        let mut pending = self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         pending.extend(messages.into_iter().map(|mut m| {
             m.thread_id = thread_id.to_string();
             m
@@ -144,7 +144,7 @@ impl<S: MemoryStore> MemoryEngine<S> {
     /// hosts call with `force = true` on session end.
     pub async fn process_pending(&self, force: bool) -> Result<ProcessReport> {
         let batch = {
-            let mut pending = self.pending.lock().expect("engine pending poisoned");
+            let mut pending = self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             if !force && pending.len() < self.config.compress_threshold_msgs {
                 return Ok(ProcessReport {
                     pending_after: pending.len(),
@@ -165,7 +165,7 @@ impl<S: MemoryStore> MemoryEngine<S> {
             }),
             Err(e) => {
                 // Nothing lost: messages go back to the front for retry.
-                let mut pending = self.pending.lock().expect("engine pending poisoned");
+                let mut pending = self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 let mut restored = batch;
                 restored.extend(pending.drain(..));
                 *pending = restored;
@@ -232,8 +232,7 @@ impl<S: MemoryStore> MemoryEngine<S> {
         // automatically: they queue up here for the host's
         // semantic confirmation channel to resolve explicitly.
         self.pending_supersedes
-            .lock()
-            .expect("engine pending_supersedes poisoned")
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
             .extend(report.pending_intents.drain(..));
 
         // Atomic commit: summary + cursor advance (CAS in the store).
@@ -445,7 +444,7 @@ impl<S: MemoryStore> MemoryEngine<S> {
 
     /// Number of messages waiting to be processed (host observability).
     pub fn pending_count(&self) -> usize {
-        self.pending.lock().expect("engine pending poisoned").len()
+        self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).len()
     }
 
     /// Whether any pending message carries a priority cue (decision,
@@ -455,8 +454,7 @@ impl<S: MemoryStore> MemoryEngine<S> {
     /// pending queue.
     pub fn has_priority_pending(&self) -> bool {
         self.pending
-            .lock()
-            .expect("engine pending poisoned")
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
             .iter()
             .any(|m| RuleExtractor::classify(m.role, &m.content).is_some())
     }
@@ -470,8 +468,7 @@ impl<S: MemoryStore> MemoryEngine<S> {
     /// observability / trigger for [`MemoryEngine::resolve_pending_supersedes`]).
     pub fn pending_supersede_count(&self) -> usize {
         self.pending_supersedes
-            .lock()
-            .expect("engine pending_supersedes poisoned")
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
             .len()
     }
 
@@ -491,8 +488,7 @@ impl<S: MemoryStore> MemoryEngine<S> {
     ) -> Result<SupersedeResolution> {
         let intents: Vec<PendingSupersedeIntent> = self
             .pending_supersedes
-            .lock()
-            .expect("engine pending_supersedes poisoned")
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
             .drain(..)
             .collect();
         let mut resolution = SupersedeResolution::default();

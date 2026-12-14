@@ -6,7 +6,9 @@
 //! escape interception).
 
 use crate::change_tracking::ChangeKind;
-use crate::file_state::{atomic_write, identity_key, FileStateCache, StateCheck};
+use crate::file_state::{
+    atomic_write, identity_key, FileStateCache, StateCheck, MAX_TEXT_FILE_BYTES,
+};
 use crate::manifest::{ToolCategory, ToolRisk};
 use crate::tool::{AgentTool, Artifact, ArtifactKind, ToolContext, ToolOutput};
 use astra_error::{Error, Result};
@@ -17,6 +19,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 // ===== list_files =====
+
+/// Cap on entries returned by one listing: large project roots (hundreds of
+/// hidden config files / generated dirs) would otherwise flood the context.
+const LIST_FILES_MAX_ENTRIES: usize = 200;
 
 pub(crate) struct ListFiles {
     root: PathBuf,
@@ -50,9 +56,13 @@ impl AgentTool for ListFiles {
     }
     async fn call(&self, args: Value, _ctx: &ToolContext) -> Result<ToolOutput> {
         let path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+        // `ensure_within_root` already returns the root-joined path; joining
+        // it onto `self.root` again double-prefixes relative roots and is
+        // wrong for drive/UNC paths.
         let full = ensure_within_root(&self.root, &PathBuf::from(path))?;
         let mut entries: Vec<String> = Vec::new();
-        let mut rd = tokio::fs::read_dir(self.root.join(&full))
+        let mut truncated = false;
+        let mut rd = tokio::fs::read_dir(&full)
             .await
             .map_err(|e| Error::tool("list_files", e.to_string()))?;
         while let Some(e) = rd
@@ -60,14 +70,37 @@ impl AgentTool for ListFiles {
             .await
             .map_err(|e| Error::tool("list_files", e.to_string()))?
         {
-            let kind = if e.path().is_dir() { "dir" } else { "file" };
+            if entries.len() >= LIST_FILES_MAX_ENTRIES {
+                truncated = true;
+                break;
+            }
+            // `file_type()` does not follow symlinks, so a broken or escaping
+            // link is reported as `symlink` instead of looking like a `file`
+            // (the model would then waste a turn on a read_file that fails).
+            let ft = e
+                .file_type()
+                .await
+                .map_err(|e| Error::tool("list_files", e.to_string()))?;
+            let kind = if ft.is_dir() {
+                "dir"
+            } else if ft.is_symlink() {
+                "symlink"
+            } else {
+                "file"
+            };
             entries.push(format!("{} {kind}", e.file_name().to_string_lossy()));
         }
         entries.sort();
         Ok(ToolOutput::from(if entries.is_empty() {
             self.texts.fs_empty_directory()
         } else {
-            entries.join("\n")
+            let mut out = entries.join("\n");
+            if truncated {
+                out.push_str(&format!(
+                    "\n… more entries omitted (showing the first {LIST_FILES_MAX_ENTRIES}); list a subdirectory or use find_path/search_files to narrow the view"
+                ));
+            }
+            out
         }))
     }
 }
@@ -84,6 +117,15 @@ pub(crate) struct ReadFile {
 /// files (e.g. markdown converted by pandoc) must be read in chunks.
 const READ_FILE_DEFAULT_LIMIT: usize = 2000;
 
+/// Hard size ceiling for full-file reads: anything larger must be read by
+/// line range (streamed), so a multi-hundred-MB log/build artifact can never
+/// OOM a small daemon host via `read_to_string`.
+pub(crate) use crate::file_state::MAX_TEXT_FILE_BYTES as READ_FILE_MAX_BYTES;
+
+/// Per-line storage cap on the streamed (large-file) read path: a single
+/// multi-MB minified line is clipped instead of being buffered whole.
+const READ_STREAM_LINE_CAP: usize = 16 * 1024;
+
 /// cat -n style line numbers: right-aligned 6 characters + tab (matches the
 /// output format of Zed's read_file; the model is familiar with this format
 /// and can refer to a specific line by number later).
@@ -94,6 +136,74 @@ fn format_with_line_numbers(lines: &[&str], start_line: usize) -> String {
         let _ = write!(out, "{:>6}\t{}", start_line + i, line);
     }
     out
+}
+
+/// Stream lines `offset..offset+limit` (1-based) from a large file without
+/// loading it whole. Each stored line is clipped to [`READ_STREAM_LINE_CAP`]
+/// bytes (marker appended), so even a single multi-GB line cannot exhaust
+/// memory. Line strings keep their trailing newline (same shape as
+/// `split_inclusive` on the normal path).
+async fn read_large_range(
+    target: &Path,
+    offset: usize,
+    limit: usize,
+) -> std::io::Result<Vec<String>> {
+    use tokio::io::BufReader;
+    let file = tokio::fs::File::open(target).await?;
+    let mut reader = BufReader::new(file);
+    let mut buf: Vec<u8> = Vec::new();
+    // Skip lines before offset without retaining them.
+    for _ in 1..offset {
+        buf.clear();
+        if read_line_capped(&mut reader, &mut buf, 0).await? == 0 {
+            return Ok(Vec::new());
+        }
+    }
+    let mut lines: Vec<String> = Vec::with_capacity(limit.min(4096));
+    for _ in 0..limit {
+        buf.clear();
+        let consumed = read_line_capped(&mut reader, &mut buf, READ_STREAM_LINE_CAP).await?;
+        if consumed == 0 {
+            break;
+        }
+        let mut line = String::from_utf8_lossy(&buf).into_owned();
+        if consumed > READ_STREAM_LINE_CAP {
+            line.push_str("…\n");
+        }
+        lines.push(line);
+    }
+    Ok(lines)
+}
+
+/// Consume one line (through `\n` or EOF) from `reader`, storing at most `cap`
+/// bytes of it in `buf` (`cap == 0` discards the line). Returns bytes consumed
+/// (0 at EOF).
+async fn read_line_capped<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    cap: usize,
+) -> std::io::Result<usize> {
+    use tokio::io::AsyncBufReadExt as _;
+    let mut total = 0usize;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(total);
+        }
+        let (chunk_len, done) = match available.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (available.len(), false),
+        };
+        if buf.len() < cap {
+            let take = chunk_len.min(cap - buf.len());
+            buf.extend_from_slice(&available[..take]);
+        }
+        reader.consume(chunk_len);
+        total += chunk_len;
+        if done {
+            return Ok(total);
+        }
+    }
 }
 
 #[async_trait]
@@ -133,7 +243,8 @@ impl AgentTool for ReadFile {
             .and_then(|v| v.as_str())
             .ok_or_else(|| Error::tool("read_file", self.texts.fs_missing_arg("path")))?;
         let full = ensure_within_root(&self.root, &PathBuf::from(path))?;
-        let target = self.root.join(&full);
+        // `full` is already root-joined (see list_files).
+        let target = full.clone();
         if let Some(image) = crate::image_read::read_image(
             &target,
             args.get("offset").is_some() || args.get("limit").is_some(),
@@ -151,6 +262,71 @@ impl AgentTool for ReadFile {
             output.artifacts.push(artifact);
             return Ok(output);
         }
+        // Parse the range/mode up front: the oversized-file path needs them
+        // before reading anything.
+        let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("text");
+        let offset = args
+            .get("offset")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(1)
+            .max(1);
+        let limit = args
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(READ_FILE_DEFAULT_LIMIT)
+            .max(1);
+        let has_range = args.get("offset").is_some() || args.get("limit").is_some();
+
+        // Size gate: oversized files are never read whole (a 500MB log or
+        // build artifact would take down a small daemon host with OOM).
+        // They are readable only by explicit line range, streamed.
+        let meta = tokio::fs::metadata(&target)
+            .await
+            .map_err(|e| Error::tool("read_file", e.to_string()))?;
+        if meta.len() > READ_FILE_MAX_BYTES {
+            if mode == "outline" {
+                return Err(Error::tool(
+                    "read_file",
+                    format!(
+                        "file is too large for outline mode ({} MB > {} MB limit); use search_files to locate code",
+                        meta.len() / 1024 / 1024,
+                        READ_FILE_MAX_BYTES / 1024 / 1024
+                    ),
+                ));
+            }
+            if mode != "text" {
+                return Err(Error::tool(
+                    "read_file",
+                    "mode must be \"text\" or \"outline\"",
+                ));
+            }
+            if !has_range {
+                return Err(Error::tool(
+                    "read_file",
+                    format!(
+                        "file is too large to read in full ({} bytes > {READ_FILE_MAX_BYTES} limit); \
+                         pass offset and/or limit to read a line range, or use search_files/find_path to locate content",
+                        meta.len()
+                    ),
+                ));
+            }
+            let sampled = read_large_range(&target, offset, limit)
+                .await
+                .map_err(|e| Error::tool("read_file", e.to_string()))?;
+            let refs: Vec<&str> = sampled.iter().map(String::as_str).collect();
+            let mut out = format_with_line_numbers(&refs, offset);
+            out.push_str(&format!(
+                "\n… (large file: {} MB > {} MB limit; showing lines {}-{} only; read another range with offset/limit; no edit/write baseline registered)",
+                meta.len() / 1024 / 1024,
+                READ_FILE_MAX_BYTES / 1024 / 1024,
+                offset,
+                offset + sampled.len().saturating_sub(1)
+            ));
+            return Ok(ToolOutput::from(out));
+        }
+
         let content = tokio::fs::read_to_string(&target)
             .await
             .map_err(|e| Error::tool("read_file", e.to_string()))?;
@@ -166,9 +342,8 @@ impl AgentTool for ReadFile {
         // Outline mode shares the same path validation, read and baseline
         // chain above; it only replaces the formatting step (low-token
         // symbol index instead of content).
-        let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("text");
         if mode == "outline" {
-            if args.get("offset").is_some() || args.get("limit").is_some() {
+            if has_range {
                 return Err(Error::tool(
                     "read_file",
                     "outline mode does not accept offset/limit",
@@ -184,21 +359,6 @@ impl AgentTool for ReadFile {
                 "mode must be \"text\" or \"outline\"",
             ));
         }
-
-        // 1-indexed inclusive-range semantics aligned with Zed: offset clamped
-        // to >= 1, limit at least 1 line
-        let offset = args
-            .get("offset")
-            .and_then(|v| v.as_u64())
-            .map(|v| v as usize)
-            .unwrap_or(1)
-            .max(1);
-        let limit = args
-            .get("limit")
-            .and_then(|v| v.as_u64())
-            .map(|v| v as usize)
-            .unwrap_or(READ_FILE_DEFAULT_LIMIT)
-            .max(1);
 
         // split_inclusive keeps each line's trailing newline (including the
         // last line) so joining doesn't lose formatting
@@ -264,8 +424,8 @@ impl AgentTool for WriteFile {
             .get("content")
             .and_then(|v| v.as_str())
             .ok_or_else(|| Error::tool("write_file", self.texts.fs_missing_arg("content")))?;
-        let full = ensure_within_root(&self.root, &PathBuf::from(path))?;
-        let target = self.root.join(&full);
+        // `ensure_within_root` already returns the root-joined path.
+        let target = ensure_within_root(&self.root, &PathBuf::from(path))?;
         // Lock/baseline key is the filesystem identity so the same file reached
         // through different spellings (`..`, symlink dirs, case) shares state.
         let key = identity_key(&target)
@@ -288,6 +448,22 @@ impl AgentTool for WriteFile {
                 return Err(Error::tool(
                     "write_file",
                     self.texts.fs_write_needs_baseline(path),
+                ));
+            }
+            // Never buffer an oversized target just to verify its baseline
+            // (the file may have grown externally after a small baseline).
+            let len = tokio::fs::metadata(&target)
+                .await
+                .map_err(|e| Error::tool("write_file", e.to_string()))?
+                .len();
+            if len > MAX_TEXT_FILE_BYTES {
+                return Err(Error::tool(
+                    "write_file",
+                    format!(
+                        "file is too large to overwrite safely ({} MB > {} MB limit)",
+                        len / 1024 / 1024,
+                        MAX_TEXT_FILE_BYTES / 1024 / 1024
+                    ),
                 ));
             }
             let disk = tokio::fs::read(&target)
@@ -444,6 +620,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_file_rejects_unranged_overflow_and_streams_ranged_reads() {
+        let root = tmp_root("read-large");
+        // Just over the 16 MB ceiling: a model asking to read it whole must be
+        // refused (previously read_to_string buffered the entire file).
+        let line = "0123456789abcdef0123456789abcdef\n"; // 33 bytes
+        let count = (READ_FILE_MAX_BYTES as usize) / line.len() + 100;
+        let mut content = String::with_capacity(count * line.len());
+        for i in 0..count {
+            content.push_str(&format!("{i:04}"));
+            content.push_str(&line[4..]);
+        }
+        std::fs::write(root.join("huge.log"), &content).unwrap();
+        let cache = test_cache();
+        let tool = ReadFile {
+            root: root.clone(),
+            cache: cache.clone(),
+            texts: test_texts(),
+        };
+
+        let err = tool
+            .call(json!({"path": "huge.log"}), &ctx())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("too large"), "{err}");
+
+        // With a line range, the streamed path returns just those lines and
+        // does not register an edit/write baseline for the huge file.
+        let out = tool
+            .call(
+                json!({"path": "huge.log", "offset": 500, "limit": 3}),
+                &ctx(),
+            )
+            .await
+            .unwrap();
+        assert!(out.content.contains("0499"), "{}", out.content);
+        assert!(out.content.contains("0501"), "{}", out.content);
+        assert!(!out.content.contains("0502"), "limit respected");
+        assert!(out.content.contains("large file"), "{}", out.content);
+        let key = identity_key(&root.join("huge.log")).await.unwrap();
+        assert!(!cache.is_registered(&key), "no baseline for huge file");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn list_files_reports_symlinks_as_symlink() {
+        let root = tmp_root("list-link");
+        std::fs::write(root.join("real.txt"), "x").unwrap();
+        std::os::unix::fs::symlink("missing-target", root.join("broken")).unwrap();
+        std::os::unix::fs::symlink("real.txt", root.join("alias")).unwrap();
+        let tool = ListFiles {
+            root: root.clone(),
+            texts: test_texts(),
+        };
+        let out = tool.call(json!({"path": "."}), &ctx()).await.unwrap();
+        assert!(out.content.contains("real.txt file"), "{}", out.content);
+        assert!(out.content.contains("broken symlink"), "{}", out.content);
+        assert!(out.content.contains("alias symlink"), "{}", out.content);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
     async fn read_file_outline_mode_lists_symbols_and_rejects_line_args() {
         let root = tmp_root("outline");
         let js = "import { x } from './x';\n\nclass Scene {\n  init() {\n    return 1;\n  }\n}\n\nexport default Scene;\n";
@@ -563,6 +801,27 @@ mod tests {
         };
         let out = empty.call(json!({"path": "src"}), &ctx()).await.unwrap();
         assert_eq!(out.content, "(empty directory)");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn list_files_truncates_oversized_directories() {
+        let root = tmp_root("list-trunc");
+        for i in 0..(LIST_FILES_MAX_ENTRIES + 5) {
+            std::fs::write(root.join(format!("f{i:03}.txt")), "x").unwrap();
+        }
+        let tool = ListFiles {
+            root: root.clone(),
+            texts: test_texts(),
+        };
+        let out = tool.call(json!({"path": "."}), &ctx()).await.unwrap();
+        assert!(
+            out.content.contains("more entries omitted"),
+            "truncation hint missing: {}",
+            out.content
+        );
+        // 200 entries + one hint line: context stays bounded.
+        assert_eq!(out.content.lines().count(), LIST_FILES_MAX_ENTRIES + 1);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

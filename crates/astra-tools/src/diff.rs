@@ -95,13 +95,29 @@ struct ChangeRegion {
     new_end: usize,
 }
 
+/// Rendered unified diff plus whole-change line stats.
+///
+/// The stats are counted from the change regions *before* line clipping / the
+/// [`DIFF_MAX_LINES`] truncation marker, so they stay accurate for very large
+/// edits (previously they were recounted from the truncated text and capped at
+/// ~400 lines).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnifiedDiff {
+    /// Rendered unified diff text (clipped/truncated for display).
+    pub text: String,
+    /// Total added lines in the change (untruncated).
+    pub insertions: usize,
+    /// Total removed lines in the change (untruncated).
+    pub deletions: usize,
+}
+
 /// Render a unified diff (hunks with `@@ -a,b +c,d @@` headers and `context`
-/// lines of surrounding context) between two whole-file texts. Returns `None`
-/// when the texts are identical. Long lines are clipped to
-/// [`DIFF_LINE_CLIP`]; the output is capped at [`DIFF_MAX_LINES`] rendered
-/// lines with a truncation marker, so even a pathological rewrite cannot
-/// flood the tool output.
-pub fn unified_diff(old: &str, new: &str, context: usize) -> Option<String> {
+/// lines of surrounding context) between two whole-file texts, returning the
+/// rendered text and the untruncated line stats. Returns `None` when the texts
+/// are identical. Long lines are clipped to [`DIFF_LINE_CLIP`]; the output is
+/// capped at [`DIFF_MAX_LINES`] rendered lines with a truncation marker, so
+/// even a pathological rewrite cannot flood the tool output.
+pub fn unified_diff_with_stats(old: &str, new: &str, context: usize) -> Option<UnifiedDiff> {
     let old_lines: Vec<&str> = old.lines().collect();
     let new_lines: Vec<&str> = new.lines().collect();
     if old_lines == new_lines {
@@ -171,6 +187,10 @@ pub fn unified_diff(old: &str, new: &str, context: usize) -> Option<String> {
         });
     }
 
+    // Untruncated stats from the change regions (before clipping/truncation).
+    let deletions: usize = regions.iter().map(|r| r.old_end - r.old_start).sum();
+    let insertions: usize = regions.iter().map(|r| r.new_end - r.new_start).sum();
+
     // Merge regions whose gap is within 2×context into single hunks.
     let mut hunks: Vec<Vec<ChangeRegion>> = Vec::new();
     for r in regions {
@@ -236,10 +256,21 @@ pub fn unified_diff(old: &str, new: &str, context: usize) -> Option<String> {
             "… (diff truncated at {DIFF_MAX_LINES} lines; read the file for the full picture)"
         ));
     }
-    Some(lines.join("\n"))
+    Some(UnifiedDiff {
+        text: lines.join("\n"),
+        insertions,
+        deletions,
+    })
+}
+
+/// Render-only wrapper around [`unified_diff_with_stats`].
+pub fn unified_diff(old: &str, new: &str, context: usize) -> Option<String> {
+    unified_diff_with_stats(old, new, context).map(|d| d.text)
 }
 
 /// Count `-`/`+` payload lines (excluding `@@` headers) in a unified diff.
+/// Prefer [`unified_diff_with_stats`] for whole-change counts: this helper
+/// only sees the rendered (possibly truncated) text.
 pub fn diff_stats(diff: &str) -> (usize, usize) {
     let mut ins = 0;
     let mut del = 0;
@@ -361,6 +392,20 @@ mod tests {
             d.lines().count()
         );
         assert!(d.contains("diff truncated"), "{d}");
+    }
+
+    #[test]
+    fn unified_diff_with_stats_keeps_untruncated_counts() {
+        let old: String = (0..2000).map(|i| format!("old {i}\n")).collect();
+        let new: String = (0..2000).map(|i| format!("new {i}\n")).collect();
+        let d = unified_diff_with_stats(&old, &new, 3).unwrap();
+        // Rendered text is capped, but the stats describe the whole change.
+        assert!(d.text.lines().count() <= DIFF_MAX_LINES + 1);
+        assert_eq!(d.insertions, 2000, "insertions must not be truncated");
+        assert_eq!(d.deletions, 2000, "deletions must not be truncated");
+        // The truncated text's own recount is wrong — documents the bug fixed.
+        let (visible_ins, visible_del) = diff_stats(&d.text);
+        assert!(visible_ins < 2000 && visible_del < 2000);
     }
 
     #[test]

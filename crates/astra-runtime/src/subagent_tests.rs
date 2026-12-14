@@ -1175,7 +1175,7 @@ async fn child_tools_still_go_through_the_permission_pipeline() {
     assert!(out.ok);
     assert_eq!(out.summary, "子任务完成");
     assert_eq!(
-        log.lock().unwrap().len(),
+        log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).len(),
         1,
         "tool executed once in the child"
     );
@@ -1201,7 +1201,7 @@ async fn child_tools_still_go_through_the_permission_pipeline() {
         .unwrap();
     assert!(out2.ok);
     assert!(
-        log2.lock().unwrap().is_empty(),
+        log2.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_empty(),
         "denied tool must not execute"
     );
 }
@@ -1219,7 +1219,7 @@ struct RecordingBridge {
 #[async_trait::async_trait]
 impl astra_permission::PermissionBridge for RecordingBridge {
     async fn request(&self, req: astra_permission::PermissionRequest) -> Decision {
-        self.seen.lock().unwrap().push(req.tool_call_id);
+        self.seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(req.tool_call_id);
         self.answer
     }
 }
@@ -1258,11 +1258,11 @@ async fn child_loop_level_confirm_reaches_host_bridge_with_blanked_id() {
 
     assert!(out.ok, "Allow decision → child completes, got {out:?}");
     assert_eq!(
-        log.lock().unwrap().len(),
+        log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).len(),
         1,
         "allowed Confirm tool executed"
     );
-    let ids = bridge.seen.lock().unwrap();
+    let ids = bridge.seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     assert_eq!(
         ids.len(),
         1,

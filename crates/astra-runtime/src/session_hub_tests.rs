@@ -240,7 +240,7 @@ async fn permission_ticket_first_decision_wins() {
         wait_for_settle(&mut sub).await,
         RunOutcome::Completed { .. }
     ));
-    assert_eq!(log.lock().unwrap().len(), 1);
+    assert_eq!(log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).len(), 1);
     assert!(hub.tickets(None).is_empty());
 }
 
@@ -270,7 +270,7 @@ async fn ticket_expires_into_deny() {
         RunOutcome::Completed { .. }
     ));
     assert!(
-        log.lock().unwrap().is_empty(),
+        log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_empty(),
         "denied tool must not execute"
     );
     assert!(hub.ticket(&ticket.id).is_none());
@@ -320,7 +320,7 @@ async fn allow_for_session_suppresses_the_next_card() {
         RunOutcome::Completed { .. }
     ));
 
-    assert_eq!(log.lock().unwrap().len(), 2, "both writes executed");
+    assert_eq!(log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).len(), 2, "both writes executed");
     assert!(hub.tickets(None).is_empty(), "no second card was raised");
 }
 
@@ -360,6 +360,118 @@ async fn allow_for_session_on_shell_degrades_to_allow_once() {
         wait_for_settle(&mut sub).await,
         RunOutcome::Completed { .. }
     ));
+}
+
+#[tokio::test]
+async fn allow_for_session_on_generate_image_degrades_to_allow_once() {
+    // Paid generation must stay per-call: one "allow for session" must not
+    // silently bill every later generate_image in the session.
+    let log = Arc::new(StdMutex::new(Vec::new()));
+    let backend = Arc::new(MockBackend::new(vec![
+        vec![tool_call_delta("t1", "generate_image")],
+        text_turn("done"),
+    ]));
+    let registry = ToolRegistry::new().register(EchoTool::ok("generate_image", "ran", log));
+    let hub = build_hub(
+        backend,
+        registry,
+        None,
+        HubDefaults::new("sys"),
+        ToolPolicy {
+            allowed_readonly: vec![],
+            confirm_tools: vec!["generate_image".into()],
+        },
+    );
+    let session = hub.create().await.unwrap();
+    let mut sub = hub.subscribe(HubFilter::All, None);
+
+    session.submit("draw").unwrap();
+    let ticket = wait_for_ticket(&mut sub).await;
+    let resolution = hub
+        .decide(&ticket.id, ApprovalDecision::AllowForSession)
+        .unwrap();
+    assert_eq!(
+        resolution,
+        TicketResolution::Permission(ApprovalDecision::AllowOnce),
+        "generate_image must never be remembered for the session"
+    );
+    assert!(session.allowlist().is_empty());
+    assert!(matches!(
+        wait_for_settle(&mut sub).await,
+        RunOutcome::Completed { .. }
+    ));
+}
+
+#[tokio::test]
+async fn sessions_have_isolated_file_state_caches() {
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(project.path().join("a.txt"), "v1\n").unwrap();
+    let base = astra_tools::fs_basic::register(ToolRegistry::new(), project.path());
+    let base = astra_tools::fs_tools::register(base, project.path());
+    let hub = build_hub(
+        Arc::new(MockBackend::new(vec![])),
+        base,
+        None,
+        HubDefaults::new("sys").with_project_root(project.path()),
+        ToolPolicy::default(),
+    );
+    let session_a = hub.create().await.unwrap();
+    let session_b = hub.create().await.unwrap();
+
+    let ctx = || astra_tools::tool::ToolContext {
+        project_root: Some(project.path().to_path_buf()),
+        bridge: Arc::new(astra_permission::AutoBridge(
+            astra_permission::Decision::Allow,
+        )),
+        cancelled: tokio_util::sync::CancellationToken::new(),
+        deadline: None,
+        run_id: None,
+        tool_call_id: None,
+    };
+
+    let read_a = session_a
+        .thread()
+        .tool_registry()
+        .get("read_file")
+        .expect("read_file registered");
+    let out = read_a.call(json!({"path": "a.txt"}), &ctx()).await.unwrap();
+    assert!(out.content.contains("v1"), "{}", out.content);
+
+    // Session B reads and writes the same file, advancing only its own baseline.
+    let read_b = session_b.thread().tool_registry().get("read_file").unwrap();
+    read_b.call(json!({"path": "a.txt"}), &ctx()).await.unwrap();
+    let write_b = session_b
+        .thread()
+        .tool_registry()
+        .get("write_file")
+        .unwrap();
+    write_b
+        .call(json!({"path": "a.txt", "content": "v2\n"}), &ctx())
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(project.path().join("a.txt")).unwrap(),
+        "v2\n"
+    );
+
+    // Session A's baseline is still v1, so its stale write is refused. With a
+    // shared cache, B's write would have advanced A's baseline to v2 and A's
+    // overwrite would have silently succeeded.
+    let write_a = session_a
+        .thread()
+        .tool_registry()
+        .get("write_file")
+        .unwrap();
+    let err = write_a
+        .call(json!({"path": "a.txt", "content": "v3\n"}), &ctx())
+        .await
+        .expect_err("stale write from another session must be refused");
+    assert!(!err.to_string().is_empty());
+    assert_eq!(
+        std::fs::read_to_string(project.path().join("a.txt")).unwrap(),
+        "v2\n",
+        "session B's edit must survive"
+    );
 }
 
 #[tokio::test]

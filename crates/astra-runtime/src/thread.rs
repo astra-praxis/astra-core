@@ -226,11 +226,11 @@ struct CancelCause(Arc<Mutex<Option<CancelReason>>>);
 
 impl CancelCause {
     fn record(&self, reason: CancelReason) {
-        *self.0.lock().unwrap() = Some(reason);
+        *self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(reason);
     }
 
     fn take(&self) -> Option<CancelReason> {
-        self.0.lock().unwrap().take()
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take()
     }
 }
 
@@ -404,7 +404,7 @@ impl Thread {
             return Ok(());
         };
         {
-            let active = self.active.lock().unwrap();
+            let active = self.active.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             self.deleted.store(true, Ordering::SeqCst);
             if let Some(run) = active.as_ref() {
                 run.token.cancel();
@@ -517,7 +517,7 @@ impl Thread {
         if text.is_empty() {
             return Err(astra_error::Error::Model("steering input is empty".into()));
         }
-        let tx = self.steering.lock().unwrap().clone();
+        let tx = self.steering.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
         let Some(tx) = tx else {
             return Err(astra_error::Error::Other(
                 "no active run to steer".to_string(),
@@ -542,7 +542,7 @@ impl Thread {
     ) -> Result<RunHandle> {
         // Admission and result commit share this lock: cancellation alone cannot
         // prevent a previously completed result from overwriting a new input.
-        let mut admission = self.active.lock().unwrap();
+        let mut admission = self.active.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if self.deleted.load(Ordering::SeqCst) {
             return Err(astra_error::Error::NotFound(format!(
                 "thread deleted: {}",
@@ -578,7 +578,7 @@ impl Thread {
                     "user input accepts only text and image blocks".into(),
                 ));
             }
-            let mut view = crate::run::request_view(&self.messages.lock().unwrap());
+            let mut view = crate::run::request_view(&self.messages.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
             view.push(message.clone());
             astra_model::image::validate_images(&view, self.backend.capabilities().vision)?;
         }
@@ -606,7 +606,7 @@ impl Thread {
         }
 
         // 2. Push the user message into the sequence
-        self.messages.lock().unwrap().push(message);
+        self.messages.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(message);
 
         // 3. Assemble the Run and spawn it
         // Per-Run outcome watch: the run task is the single writer (terminal
@@ -637,7 +637,7 @@ impl Thread {
         config.active_skill = self.config.active_skill.clone();
         // Thinking config takes the current value (Zed mode: switchable
         // mid-conversation, applies to this and subsequent Runs)
-        let thinking = self.thinking.lock().unwrap().clone();
+        let thinking = self.thinking.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
         config.thinking = astra_model::ThinkingConfig {
             enabled: thinking.enabled,
             effort: thinking.effort,
@@ -659,7 +659,7 @@ impl Thread {
         // drains at turn boundaries. Cleared on settle (guarded by the
         // generation so a newer run's channel is never wiped).
         let (steer_tx, steer_rx) = mpsc::channel::<ChatMessage>(32);
-        *self.steering.lock().unwrap() = Some(steer_tx);
+        *self.steering.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(steer_tx);
         config.steering = Some(Arc::new(std::sync::Mutex::new(steer_rx)));
 
         // Phase 2.5: auto-activate a skill by keyword-resolving the user input.
@@ -743,7 +743,7 @@ impl Thread {
             }
             // Keep the stream alive until memory commit and persistence finish.
             let completion_tx = fwd_tx.clone();
-            let snapshot = messages_arc.lock().unwrap().clone();
+            let snapshot = messages_arc.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
             let base_len = snapshot.len();
 
             // ===== Phase 3.3 增量钩子装配（惰性前缀冲刷） =====
@@ -790,7 +790,7 @@ impl Thread {
                         if !state.prefix_done.swap(true, Ordering::SeqCst) {
                             let base_len = snapshot.len();
                             let prefix = {
-                                let pl = persisted_len.lock().unwrap();
+                                let pl = persisted_len.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                                 let from = (*pl).min(base_len);
                                 snapshot[from..].to_vec()
                             };
@@ -805,7 +805,7 @@ impl Thread {
                                     prefix_ok = false;
                                     break;
                                 }
-                                *persisted_len.lock().unwrap() += 1;
+                                *persisted_len.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) += 1;
                             }
                             if !prefix_ok {
                                 state.failed.store(true, Ordering::SeqCst);
@@ -878,7 +878,7 @@ impl Thread {
                 .find(|m| m.role == Role::Assistant)
                 .cloned();
             {
-                let _admission = admission.lock().unwrap();
+                let _admission = admission.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 if !deleted.load(Ordering::SeqCst) {
                     // A stale final reply must not answer the newer input. Successful
                     // Runs end with one text reply; retain all preceding tool history.
@@ -891,7 +891,7 @@ impl Thread {
                     // Execution serializes Run writers; admission only appends input.
                     // Insert this Run's suffix before input admitted after its snapshot,
                     // even on failure or cancellation, without replacing that input.
-                    messages_arc.lock().unwrap().splice(
+                    messages_arc.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).splice(
                         base_len..base_len,
                         outcome.messages.into_iter().skip(base_len),
                     );
@@ -900,14 +900,14 @@ impl Thread {
             // Settle the steering slot: only when this run is still the
             // current generation (a newer run owns the slot otherwise).
             if generation_counter.load(Ordering::SeqCst) == generation {
-                *steering_slot.lock().unwrap() = None;
+                *steering_slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
             }
 
             // 并入增量钩子已落盘的条数：此时本 Run 产出的消息已通过上方
             // splice 进入内存，watermark 重新满足 persisted_len ≤ mem.len，
             // 结束时 write-through 的 delta 自然只剩未被钩子覆盖的尾部
             // （最终回复 + 运行期间新准入的输入）。
-            *persisted_len.lock().unwrap() += flush_state.hook_flushed.load(Ordering::SeqCst);
+            *persisted_len.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) += flush_state.hook_flushed.load(Ordering::SeqCst);
 
             // Phase 3.2 write-through: persist the in-memory delta beyond what
             // earlier Runs already flushed. The shared `persisted_len` watermark
@@ -926,8 +926,8 @@ impl Thread {
             // must reconcile against the store.
             if let (Some(store), Some(tid)) = (store, thread_id) {
                 let delta = {
-                    let pl = persisted_len.lock().unwrap();
-                    let mem = messages_arc.lock().unwrap().clone();
+                    let pl = persisted_len.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let mem = messages_arc.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
                     let from = (*pl).min(mem.len());
                     mem[from..].to_vec()
                 };
@@ -964,7 +964,7 @@ impl Thread {
                             );
                             break;
                         }
-                        *persisted_len.lock().unwrap() += 1;
+                        *persisted_len.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) += 1;
                     }
                 }
             }
@@ -986,11 +986,11 @@ impl Thread {
 
     /// Snapshot of the current message sequence (for persistence and UI restore)
     pub fn messages(&self) -> Vec<ChatMessage> {
-        self.messages.lock().unwrap().clone()
+        self.messages.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
     }
 
     pub fn history_len(&self) -> usize {
-        self.messages.lock().unwrap().len()
+        self.messages.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).len()
     }
 
     // ===== Conversation rewind (host "edit & resend" / rewind flows) =====
@@ -1040,7 +1040,7 @@ impl Thread {
     /// in-memory suffixes above the anchor are dropped.
     /// Conversation-only: no workspace restore or artifact reconciliation.
     pub async fn rewind_to(&self, anchor: u64) -> Result<()> {
-        if let Some(run) = self.active.lock().unwrap().take() {
+        if let Some(run) = self.active.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take() {
             run.token.cancel();
         }
         let _execution = self.execution.lock().await;
@@ -1057,9 +1057,9 @@ impl Thread {
         store.rewind_messages_to(tid, anchor).await?;
         let records = store.messages(tid).await?;
         {
-            let mut messages = self.messages.lock().unwrap();
+            let mut messages = self.messages.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             *messages = records.into_iter().map(|r| r.message).collect();
-            *self.persisted_len.lock().unwrap() = messages.len();
+            *self.persisted_len.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = messages.len();
         }
         Ok(())
     }
@@ -1081,7 +1081,7 @@ impl Thread {
     /// through the forwarder's stream-close path — cancel itself never
     /// writes state.
     pub fn cancel(&self) {
-        if let Some(run) = self.active.lock().unwrap().take() {
+        if let Some(run) = self.active.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take() {
             run.token.cancel();
         }
     }
@@ -1090,13 +1090,20 @@ impl Thread {
         &self.config.session_id
     }
 
+    /// The tool registry this thread's runs execute against. Per-session hosts
+    /// inject a session-specific registry (ask_user, filesystem state) —
+    /// exposed so callers/tests can inspect the actual injected toolset.
+    pub fn tool_registry(&self) -> &ToolRegistry {
+        &self.registry
+    }
+
     pub fn project_root(&self) -> Option<&PathBuf> {
         self.config.project_root.as_ref()
     }
 
     /// Snapshot of the current thinking configuration (for host UI echo)
     pub fn thinking(&self) -> (Option<bool>, Option<String>) {
-        let t = self.thinking.lock().unwrap();
+        let t = self.thinking.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         (t.enabled, t.effort.clone())
     }
 
@@ -1139,7 +1146,7 @@ impl Thread {
             ?effort,
             "thinking settings updated for subsequent Runs"
         );
-        *self.thinking.lock().unwrap() = ThinkingSetting { enabled, effort };
+        *self.thinking.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = ThinkingSetting { enabled, effort };
         Ok(())
     }
 
@@ -1261,7 +1268,7 @@ mod tests {
             _scope: Option<crate::memory::MemoryScope>,
             limit: usize,
         ) -> astra_error::Result<Vec<crate::memory::MemoryEntry>> {
-            self.queries.lock().unwrap().push((query.to_owned(), limit));
+            self.queries.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push((query.to_owned(), limit));
             Ok(vec![crate::memory::MemoryEntry {
                 id: "m1".into(),
                 scope: crate::memory::MemoryScope::User,
@@ -1297,11 +1304,11 @@ mod tests {
 
         // The user input reached the provider with the thread's limit...
         assert_eq!(
-            memory.queries.lock().unwrap().as_slice(),
+            memory.queries.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_slice(),
             [("帮我配一下主题".to_string(), 3)]
         );
         // ...and the hit landed in the model's system prompt.
-        let systems = backend.systems.lock().unwrap().clone();
+        let systems = backend.systems.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
         assert!(!systems.is_empty());
         assert!(systems
             .iter()
@@ -1372,7 +1379,7 @@ mod tests {
         )
         .await;
 
-        let systems = backend.systems.lock().unwrap().clone();
+        let systems = backend.systems.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
         assert!(!systems.is_empty());
         for system in &systems {
             assert!(system.starts_with("你是通用助手"));
@@ -1434,7 +1441,7 @@ mod tests {
         )
         .await;
 
-        let systems = backend.systems.lock().unwrap().clone();
+        let systems = backend.systems.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
         assert!(!systems.is_empty());
         for system in &systems {
             assert!(system.starts_with("你是通用助手"));
@@ -1486,7 +1493,7 @@ mod tests {
         )
         .await;
 
-        let systems = backend.systems.lock().unwrap().clone();
+        let systems = backend.systems.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
         assert!(!systems.is_empty());
         for system in &systems {
             assert!(system.contains("ACTIVE SKILL: 代码评审员"));
@@ -1532,7 +1539,7 @@ mod tests {
         )
         .await;
 
-        let systems = backend.systems.lock().unwrap().clone();
+        let systems = backend.systems.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
         assert!(!systems.is_empty());
         for system in &systems {
             assert_eq!(
@@ -1706,7 +1713,7 @@ mod tests {
         )
         .await;
         assert_eq!(
-            log.lock().unwrap().len(),
+            log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).len(),
             1,
             "only the first tool call executes within the budget"
         );
@@ -2529,7 +2536,7 @@ mod tests {
         async fn stream_completion(&self, _req: ModelRequest) -> astra_error::Result<DeltaStream> {
             self.entered.store(true, Ordering::SeqCst);
             let _guard = self.gate.lock().await;
-            let script = self.turns.lock().unwrap().pop_front().unwrap_or_else(|| {
+            let script = self.turns.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).pop_front().unwrap_or_else(|| {
                 vec![Delta::Text {
                     text: "late".into(),
                 }]
@@ -3190,7 +3197,7 @@ mod tests {
         while rx2.recv().await.is_some() {}
 
         {
-            let requests = capture.requests.lock().unwrap();
+            let requests = capture.requests.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             assert_eq!(requests.len(), 1);
             assert_eq!(
                 requests[0].messages.len(),
@@ -3370,7 +3377,7 @@ mod tests {
         let _h = thread.send("二问", tx);
         wait_until(|| thread.history_len() == 4, "第二轮 Run 完成").await;
 
-        let requests = backend.requests.lock().unwrap();
+        let requests = backend.requests.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[0].thinking.enabled, None, "切换前不携带字段");
         assert_eq!(requests[0].thinking.effort, None);
@@ -3426,7 +3433,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel(4096);
         let _h = restored.send("继续", tx);
         wait_until(|| restored.history_len() == 2, "恢复后 Run 完成").await;
-        let requests = backend.requests.lock().unwrap();
+        let requests = backend.requests.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         assert_eq!(requests[0].thinking.enabled, Some(false));
         assert_eq!(requests[0].thinking.effort, None);
     }

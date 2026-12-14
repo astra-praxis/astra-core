@@ -71,6 +71,13 @@ pub async fn build_registry(
 ) -> Result<(ToolRegistry, Vec<String>)> {
     let load_externals = !matches!(args.command, Command::Checkpoint { .. });
     let mut registry = ToolRegistry::new().register(AskUserTool::new(terminal.clone()));
+    // Skill libraries: project `.astra/skills` shadows `<astra_home>/skills`
+    // (same layering as desktop and daemon).
+    let skill_dirs = astra_tools::skill_tools::layered_dirs(
+        assembly.project_root.as_deref(),
+        &assembly.astra_home,
+    );
+    registry = astra_tools::skill_tools::register_dirs(registry, &skill_dirs);
     if let Some(root) = &assembly.project_root {
         // One shared file-state cache: read_file registers content baselines
         // that edit_file / write_file validate against (stale-write protection).

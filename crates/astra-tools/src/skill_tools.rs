@@ -60,6 +60,23 @@ pub fn summary_in(dir: &Path) -> Vec<SkillSummary> {
     skills
 }
 
+/// Summary list merged across multiple skill libraries in priority order
+/// (earlier directories win on duplicate names): project skills → global
+/// library → built-ins. Sorted by name for stable output.
+pub fn summary_in_dirs(dirs: &[PathBuf]) -> Vec<SkillSummary> {
+    let mut seen = std::collections::HashSet::new();
+    let mut skills: Vec<SkillSummary> = Vec::new();
+    for dir in dirs {
+        for s in summary_in(dir) {
+            if seen.insert(s.name.clone()) {
+                skills.push(s);
+            }
+        }
+    }
+    skills.sort_by(|a, b| a.name.cmp(&b.name));
+    skills
+}
+
 /// Read skill content: SKILL.md by default; a skill-relative path may be given. Overlong content is truncated.
 pub fn read_skill_content(
     dir: &Path,
@@ -83,8 +100,24 @@ pub fn read_skill_content(
     Ok(content)
 }
 
+/// Multi-library read: the first directory (highest priority) containing the
+/// skill wins, so a project-level skill shadows a global one of the same name.
+pub fn read_skill_content_in_dirs(
+    dirs: &[PathBuf],
+    name: &str,
+    file: Option<&str>,
+) -> std::result::Result<String, String> {
+    validate_skill_name(name)?;
+    for dir in dirs {
+        if dir.join(name.trim()).is_dir() {
+            return read_skill_content(dir, name, file);
+        }
+    }
+    Err(format!("skill '{name}' does not exist"))
+}
+
 struct ListSkills {
-    dir: PathBuf,
+    dirs: Vec<PathBuf>,
 }
 
 #[async_trait]
@@ -109,8 +142,8 @@ impl AgentTool for ListSkills {
     }
     async fn call(&self, _args: Value, _ctx: &ToolContext) -> Result<ToolOutput> {
         let skills = tokio::task::spawn_blocking({
-            let dir = self.dir.clone();
-            move || summary_in(&dir)
+            let dirs = self.dirs.clone();
+            move || summary_in_dirs(&dirs)
         })
         .await
         .map_err(|e| Error::tool("list_skills", e.to_string()))?;
@@ -131,7 +164,7 @@ impl AgentTool for ListSkills {
 }
 
 struct ReadSkill {
-    dir: PathBuf,
+    dirs: Vec<PathBuf>,
 }
 
 #[async_trait]
@@ -167,26 +200,46 @@ impl AgentTool for ReadSkill {
             .and_then(|v| v.as_str())
             .ok_or_else(|| Error::tool("read_skill", "missing name"))?;
         let file = args.get("file").and_then(|v| v.as_str());
-        let dir = self.dir.clone();
+        let dirs = self.dirs.clone();
         let name = name.to_string();
         let file = file.map(|s| s.to_string());
-        let content =
-            tokio::task::spawn_blocking(move || read_skill_content(&dir, &name, file.as_deref()))
-                .await
-                .map_err(|e| Error::tool("read_skill", e.to_string()))?
-                .map_err(|e| Error::tool("read_skill", e))?;
+        let content = tokio::task::spawn_blocking(move || {
+            read_skill_content_in_dirs(&dirs, &name, file.as_deref())
+        })
+        .await
+        .map_err(|e| Error::tool("read_skill", e.to_string()))?
+        .map_err(|e| Error::tool("read_skill", e))?;
         Ok(ToolOutput::from(content))
     }
 }
 
-/// Register the skill tools (no project root needed; usable in plain chat)
+/// Register the skill tools (no project root needed; usable in plain chat).
 pub fn register(reg: crate::tool::ToolRegistry, dir: &Path) -> crate::tool::ToolRegistry {
-    reg.register(ListSkills {
-        dir: dir.to_path_buf(),
-    })
-    .register(ReadSkill {
-        dir: dir.to_path_buf(),
-    })
+    register_dirs(reg, &[dir.to_path_buf()])
+}
+
+/// Register with multiple skill libraries searched in priority order (project
+/// skills first, then the global library). Duplicate names resolve to the
+/// first directory that defines them.
+pub fn register_dirs(
+    reg: crate::tool::ToolRegistry,
+    dirs: &[PathBuf],
+) -> crate::tool::ToolRegistry {
+    let dirs = dirs.to_vec();
+    reg.register(ListSkills { dirs: dirs.clone() })
+        .register(ReadSkill { dirs })
+}
+
+/// Layered skill directories for a host: project `.astra/skills` if a project
+/// root exists, then the user library `<astra_home>/skills`. Earlier entries
+/// win on duplicate skill names.
+pub fn layered_dirs(project_root: Option<&Path>, astra_home: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(root) = project_root {
+        dirs.push(root.join(".astra").join("skills"));
+    }
+    dirs.push(astra_home.join("skills"));
+    dirs
 }
 
 #[cfg(test)]
@@ -274,16 +327,20 @@ mod tests {
         assert_eq!(ref_doc, "参考内容");
 
         // Tool layer
-        let tool_out = ReadSkill { dir: dir.clone() }
-            .call(json!({"name": "demo"}), &ctx())
-            .await
-            .unwrap();
+        let tool_out = ReadSkill {
+            dirs: vec![dir.clone()],
+        }
+        .call(json!({"name": "demo"}), &ctx())
+        .await
+        .unwrap();
         assert!(tool_out.content.contains("步骤内容"));
 
-        let list_out = ListSkills { dir: dir.clone() }
-            .call(json!({}), &ctx())
-            .await
-            .unwrap();
+        let list_out = ListSkills {
+            dirs: vec![dir.clone()],
+        }
+        .call(json!({}), &ctx())
+        .await
+        .unwrap();
         assert!(list_out.content.contains("- demo: 演示技能"));
 
         fs::remove_dir_all(&dir).unwrap();
@@ -332,7 +389,9 @@ mod tests {
         symlink("docs/manifest.yaml", dir.join("internal/skill.yaml")).unwrap();
         fs::write(dir.join("healthy/SKILL.md"), "healthy body").unwrap();
 
-        let tool = ReadSkill { dir: dir.clone() };
+        let tool = ReadSkill {
+            dirs: vec![dir.clone()],
+        };
         for file in ["SKILL.md", "skill.yaml", "docs/SKILL.md"] {
             assert!(tool
                 .call(json!({"name": "escaped", "file": file}), &ctx())
@@ -385,10 +444,12 @@ mod tests {
             "字".repeat(SKILL_READ_MAX_CHARS + 500),
         )
         .unwrap();
-        let out = ReadSkill { dir: dir.clone() }
-            .call(json!({"name": "big"}), &ctx())
-            .await
-            .unwrap();
+        let out = ReadSkill {
+            dirs: vec![dir.clone()],
+        }
+        .call(json!({"name": "big"}), &ctx())
+        .await
+        .unwrap();
         assert!(out.content.contains("truncated"));
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -396,11 +457,87 @@ mod tests {
     #[tokio::test]
     async fn empty_library_reports_empty() {
         let dir = tmp_dir("empty");
-        let out = ListSkills { dir: dir.clone() }
+        let out = ListSkills {
+            dirs: vec![dir.clone()],
+        }
+        .call(json!({}), &ctx())
+        .await
+        .unwrap();
+        assert_eq!(out.content, "the skill library is empty");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn layered_dirs_puts_project_first() {
+        let home = Path::new("/home/u/.astra");
+        let root = Path::new("/work/proj");
+        let dirs = layered_dirs(Some(root), home);
+        assert_eq!(
+            dirs,
+            vec![root.join(".astra").join("skills"), home.join("skills"),]
+        );
+        assert_eq!(layered_dirs(None, home), vec![home.join("skills")]);
+    }
+
+    #[tokio::test]
+    async fn multiple_libraries_merge_with_project_priority() {
+        let project = tmp_dir("multi-project");
+        let global = tmp_dir("multi-global");
+        fs::create_dir_all(project.join("shared")).unwrap();
+        fs::write(
+            project.join("shared/SKILL.md"),
+            "---\ndescription: project version\n---\nproject body",
+        )
+        .unwrap();
+        fs::create_dir_all(project.join("only-project")).unwrap();
+        fs::write(project.join("only-project/SKILL.md"), "project only").unwrap();
+        fs::create_dir_all(global.join("shared")).unwrap();
+        fs::write(
+            global.join("shared/SKILL.md"),
+            "---\ndescription: global version\n---\nglobal body",
+        )
+        .unwrap();
+        fs::create_dir_all(global.join("only-global")).unwrap();
+        fs::write(global.join("only-global/SKILL.md"), "global only").unwrap();
+
+        let dirs = vec![project.clone(), global.clone()];
+        let list = ListSkills { dirs: dirs.clone() }
             .call(json!({}), &ctx())
             .await
             .unwrap();
-        assert_eq!(out.content, "the skill library is empty");
-        fs::remove_dir_all(&dir).unwrap();
+        // Both libraries merge; the duplicate name appears once with the
+        // project description.
+        assert!(list.content.contains("only-project"), "{}", list.content);
+        assert!(list.content.contains("only-global"), "{}", list.content);
+        assert!(
+            list.content.contains("shared: project version"),
+            "{}",
+            list.content
+        );
+        assert_eq!(list.content.matches("shared:").count(), 1);
+
+        // Read resolves the shadowed name to the project copy, and a
+        // global-only skill is still reachable.
+        let shared = ReadSkill { dirs: dirs.clone() }
+            .call(json!({"name": "shared"}), &ctx())
+            .await
+            .unwrap();
+        assert!(
+            shared.content.contains("project body") && !shared.content.contains("global body"),
+            "project skill must shadow the global one: {}",
+            shared.content
+        );
+        let global_only = ReadSkill { dirs }
+            .call(json!({"name": "only-global"}), &ctx())
+            .await
+            .unwrap();
+        assert!(
+            global_only.content.contains("global only"),
+            "{}",
+            global_only.content
+        );
+
+        fs::remove_dir_all(&project).unwrap();
+        fs::remove_dir_all(&global).unwrap();
     }
 }

@@ -139,7 +139,7 @@ graph TD
 全部 crate 已发布到 [crates.io](https://crates.io/crates/astra-agent)，桌面端（及其他宿主）按版本号引用即可——单独克隆桌面端仓库就能直接构建：
 
 ```toml
-agent-core = { package = "astra-agent", version = "0.1.0" }
+agent-core = { package = "astra-agent", version = "0.1.1" }
 ```
 
 若需要同时修改内核与宿主，用**不提交**的 `.cargo/config.toml` 把依赖指到本地目录
