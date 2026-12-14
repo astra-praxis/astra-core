@@ -4,18 +4,22 @@
 Node.js, no desktop session. It serves HTTP, SSE and the mobile WebSocket
 protocol, and can connect out through a relay so no inbound port is required.
 
-## 0. Or take the prebuilt binary
+## 0. Install
 
-Every release ships a static musl build (`astra-daemon` + `astra` CLI + the
-two docs):
+Take the prebuilt binary from GitHub Releases, install from crates.io, or
+build from source:
 
 ```sh
+# Option A: release tarball (astra-daemon + astra CLI, static musl)
 curl -L -o astra.tgz \
   https://github.com/astra-praxis/astra-core/releases/latest/download/astra-core-x86_64-linux-musl.tar.gz
 tar -xzf astra.tgz && sudo install -m 0755 ./astra-daemon /usr/local/bin/
+
+# Option B: crates.io (needs a Rust toolchain on the server)
+cargo install astra-daemon
 ```
 
-## 1. Build a static Linux binary
+## 1. Or build a static Linux binary yourself
 
 ```sh
 rustup target add x86_64-unknown-linux-musl

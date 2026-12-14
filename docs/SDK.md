@@ -71,9 +71,9 @@ gate（fs / net / shell / skills），最小嵌入只拉需要的。
 ### 2.0 接入（把 SDK 加进你的项目）
 
 ```toml
-# Cargo.toml —— 宿主只依赖 astra-agent 门面（发布前形态；发布后即 crates.io 一行）
+# Cargo.toml —— 宿主只依赖 astra-agent 门面（crates.io 一行；开发内核时用 [patch.crates-io] 指到本地）
 [dependencies]
-astra-agent = { path = "<astra-core 仓库路径>" }
+astra-agent = "0.1.0"
 
 # 文档示例隐含需要的宿主侧依赖
  tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

@@ -4,6 +4,11 @@
 
 [English](README.md) · [架构](docs/ARCHITECTURE.md) · [配置](docs/CONFIG.md) · [自托管](docs/SELF_HOSTING.md) · [SDK 指南](docs/SDK.md)
 
+[![crates.io](https://img.shields.io/crates/v/astra-agent.svg?logo=rust)](https://crates.io/crates/astra-agent)
+[![docs.rs](https://img.shields.io/docsrs/astra-agent?logo=docsdotrs)](https://docs.rs/astra-agent)
+[![CI](https://github.com/astra-praxis/astra-core/actions/workflows/ci.yml/badge.svg)](https://github.com/astra-praxis/astra-core/actions/workflows/ci.yml)
+[![License](https://img.shields.io/crates/l/astra-agent.svg)](LICENSE)
+
 Astra Core 是 [Astra 桌面端](https://github.com/astra-praxis/astra) 的内核。它以一组职责单一的 crate 提供，并附带两个二进制：
 
 - **`astra`**（CLI）—— 检查配置、运行会话、脚本化运行时。
@@ -21,12 +26,15 @@ Astra Core 是 [Astra 桌面端](https://github.com/astra-praxis/astra) 的内�
 
 ## 快速开始
 
+两个二进制已发布到 crates.io，无需克隆仓库即可安装，也可从源码构建：
+
 ```sh
+cargo install astra-daemon astra-cli      # 直接安装二进制，无需克隆
+# 或从源码：
 git clone https://github.com/astra-praxis/astra-core.git
 cd astra-core
-
-cargo test --workspace          # 约 990 个测试，无需联网
-cargo run -p astra-cli -- --help
+cargo test --workspace                    # 约 1100 个测试，无需联网
+cargo install --path crates/astra-daemon  # 或：cargo run -p astra-daemon -- --help
 ```
 
 配置模型（密钥不落配置文件）：
@@ -50,13 +58,19 @@ type = "sqlite"
 
 ```sh
 export OPENAI_API_KEY=...
-cargo run -p astra-daemon -- pair --bind 127.0.0.1:8787 --name "laptop"
-cargo run -p astra-daemon
+astra-daemon pair --bind 127.0.0.1:8787 --name "laptop"
+astra-daemon
 ```
 
 `pair` 会输出绑定链接、深链与终端二维码；设备密钥只保存 SHA-256 哈希。
 
 ## 嵌入
+
+从 crates.io 添加门面 crate：
+
+```sh
+cargo add astra-agent
+```
 
 ```rust
 use astra_agent::prelude::*;
@@ -104,7 +118,8 @@ graph TD
     R --> A[astra-agent]
     C[astra-config] --> A
     S[astra-store-sqlite] --> A
-    MEM[astra-memory] --> R
+    MEM[astra-memory] --> MP[astra-memory-provider]
+    MP --> R
     A --> CLI[astra-cli]
     A --> D[astra-daemon]
     D --> REL[astra-relay]
@@ -119,21 +134,19 @@ graph TD
 - [docs/SELF_HOSTING.md](docs/SELF_HOSTING.md) —— systemd / Docker 部署
 - [docs/SDK.md](docs/SDK.md) —— 完整嵌入指南
 
-## 两仓并排 clone
-
 ## 被桌面端使用
 
-桌面端通过 Cargo 的 **git 依赖 + tag** 使用本工作区，不需要并排克隆：
+全部 crate 已发布到 [crates.io](https://crates.io/crates/astra-agent)，桌面端（及其他宿主）按版本号引用即可——单独克隆桌面端仓库就能直接构建：
 
 ```toml
-agent-core = { package = "astra-agent", git = "https://github.com/astra-praxis/astra-core", tag = "v0.1.0" }
+agent-core = { package = "astra-agent", version = "0.1.0" }
 ```
 
-若需要同时修改内核与桌面端，用**不提交**的 `.cargo/config.toml` 把依赖指到本地目录
+若需要同时修改内核与宿主，用**不提交**的 `.cargo/config.toml` 把依赖指到本地目录
 （提交它会把 lockfile 变成 path 源）：
 
 ```toml
-[patch."https://github.com/astra-praxis/astra-core"]
+[patch.crates-io]
 astra-agent = { path = "../astra-core" }
 # …每个 crate 一条
 ```

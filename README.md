@@ -4,6 +4,11 @@
 
 [中文](README_zh.md) · [Architecture](docs/ARCHITECTURE.md) · [Config](docs/CONFIG.md) · [Self-hosting](docs/SELF_HOSTING.md) · [SDK guide](docs/SDK.md)
 
+[![crates.io](https://img.shields.io/crates/v/astra-agent.svg?logo=rust)](https://crates.io/crates/astra-agent)
+[![docs.rs](https://img.shields.io/docsrs/astra-agent?logo=docsdotrs)](https://docs.rs/astra-agent)
+[![CI](https://github.com/astra-praxis/astra-core/actions/workflows/ci.yml/badge.svg)](https://github.com/astra-praxis/astra-core/actions/workflows/ci.yml)
+[![License](https://img.shields.io/crates/l/astra-agent.svg)](https://github.com/astra-praxis/astra-core#license)
+
 <!-- TODO(open-source): drop a 15–30s approval GIF here (assets/approval.gif). -->
 
 Astra Core is the engine behind the [Astra desktop app](https://github.com/astra-praxis/astra). It ships as a workspace of focused crates plus two binaries:
@@ -23,12 +28,15 @@ Model providers are OpenAI-compatible or Anthropic; tools, permissions and persi
 
 ## Quick start
 
+The two binaries are on crates.io — install without cloning, or build from source:
+
 ```sh
+cargo install astra-daemon astra-cli      # binaries, no clone needed
+# or from source:
 git clone https://github.com/astra-praxis/astra-core.git
 cd astra-core
-
-cargo test --workspace          # ~990 tests, no network needed
-cargo run -p astra-cli -- --help
+cargo test --workspace                    # ~1100 tests, no network needed
+cargo install --path crates/astra-daemon  # or: cargo run -p astra-daemon -- --help
 ```
 
 Configure a model (secrets stay out of the file):
@@ -52,13 +60,19 @@ Run it headless and pair a phone:
 
 ```sh
 export OPENAI_API_KEY=...
-cargo run -p astra-daemon -- pair --bind 127.0.0.1:8787 --name "laptop"
-cargo run -p astra-daemon
+astra-daemon pair --bind 127.0.0.1:8787 --name "laptop"
+astra-daemon
 ```
 
 `pair` prints a pairing URL, a deep link and a terminal QR code; only the SHA-256 hash of the device key is stored.
 
 ## Embed it
+
+Add the umbrella crate from crates.io:
+
+```sh
+cargo add astra-agent
+```
 
 ```rust
 use astra_agent::prelude::*;
@@ -144,19 +158,20 @@ graph TD
 
 ## Consuming this workspace
 
-The desktop app depends on these crates through a Cargo **git dependency pinned
-to a tag**, so no sibling checkout is needed:
+All crates are published to [crates.io](https://crates.io/crates/astra-agent),
+so the desktop app (and any other host) depends on them by version — a single
+clone of the app repo builds out of the box:
 
 ```toml
-agent-core = { package = "astra-agent", git = "https://github.com/astra-praxis/astra-core", tag = "v0.1.0" }
+agent-core = { package = "astra-agent", version = "0.1.0" }
 ```
 
-When hacking on the runtime and the app together, point Cargo at a local
+When hacking on the runtime and a host together, point Cargo at a local
 checkout with an uncommitted `.cargo/config.toml` (never commit it — it turns
 the lockfile into path sources):
 
 ```toml
-[patch."https://github.com/astra-praxis/astra-core"]
+[patch.crates-io]
 astra-agent = { path = "../astra-core" }
 # …one entry per crate
 ```
