@@ -63,7 +63,10 @@ impl PlanTracker {
 
     /// Current version number (used by the Run loop for change detection)
     pub fn version(&self) -> u64 {
-        self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).version
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .version
     }
 
     /// Snapshot of the current plan (returns an empty plan when none exists)
@@ -83,7 +86,10 @@ impl PlanTracker {
         if steps.is_empty() {
             return Err("the plan must not be empty: submit at least one step".into());
         }
-        let mut inner = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let old = inner.plan.clone().unwrap_or_else(Plan::empty);
 
         // Positions are pinned by first occurrence; same id updates, new ids append

@@ -89,7 +89,12 @@ pub async fn resolve(program: &str) -> ResolvedProgram {
     if program.contains('/') || program.contains('\\') {
         return ResolvedProgram::as_is(program);
     }
-    if let Some(cached) = resolved_cache().lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(program).cloned() {
+    if let Some(cached) = resolved_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(program)
+        .cloned()
+    {
         return cached.unwrap_or_else(|| ResolvedProgram::as_is(program));
     }
     let host_dirs = host_search_dirs();
@@ -138,7 +143,12 @@ pub fn resolve_sync(program: &str) -> ResolvedProgram {
     if program.contains('/') || program.contains('\\') {
         return ResolvedProgram::as_is(program);
     }
-    if let Some(cached) = resolved_cache_sync().lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(program).cloned() {
+    if let Some(cached) = resolved_cache_sync()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(program)
+        .cloned()
+    {
         return cached;
     }
     let found = find_executable_in_dirs(program, &host_search_dirs())

@@ -130,7 +130,10 @@ impl InMemoryArtifactRegistry {
 #[async_trait]
 impl ArtifactRegistry for InMemoryArtifactRegistry {
     async fn record(&self, thread_id: &ThreadId, artifact: Artifact) -> Result<ArtifactRecord> {
-        let mut records = self.records.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut records = self
+            .records
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if records.iter().any(|r| r.id == artifact.id) {
             return Err(Error::Other(format!(
                 "duplicate artifact id: {}",

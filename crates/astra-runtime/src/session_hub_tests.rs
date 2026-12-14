@@ -240,7 +240,12 @@ async fn permission_ticket_first_decision_wins() {
         wait_for_settle(&mut sub).await,
         RunOutcome::Completed { .. }
     ));
-    assert_eq!(log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).len(), 1);
+    assert_eq!(
+        log.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len(),
+        1
+    );
     assert!(hub.tickets(None).is_empty());
 }
 
@@ -270,7 +275,9 @@ async fn ticket_expires_into_deny() {
         RunOutcome::Completed { .. }
     ));
     assert!(
-        log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_empty(),
+        log.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty(),
         "denied tool must not execute"
     );
     assert!(hub.ticket(&ticket.id).is_none());
@@ -320,7 +327,13 @@ async fn allow_for_session_suppresses_the_next_card() {
         RunOutcome::Completed { .. }
     ));
 
-    assert_eq!(log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).len(), 2, "both writes executed");
+    assert_eq!(
+        log.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len(),
+        2,
+        "both writes executed"
+    );
     assert!(hub.tickets(None).is_empty(), "no second card was raised");
 }
 

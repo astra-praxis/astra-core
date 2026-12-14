@@ -237,7 +237,10 @@ impl McpManager {
     /// `cwd`. Without it a GUI-launched host leaves servers at `/`, where
     /// relative-path writes (snapshot dirs, temp files) fail.
     pub fn with_default_cwd(self, cwd: impl Into<std::path::PathBuf>) -> Self {
-        *self.default_cwd.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(cwd.into());
+        *self
+            .default_cwd
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(cwd.into());
         self
     }
 
@@ -245,7 +248,10 @@ impl McpManager {
     /// host: bind the session workspace right before `load_and_register`).
     /// Last writer wins; callers set it once before any server spawns.
     pub fn set_default_cwd(&self, cwd: impl Into<std::path::PathBuf>) {
-        *self.default_cwd.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(cwd.into());
+        *self
+            .default_cwd
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(cwd.into());
     }
 
     /// Wire up unified task adoption (D6 rev.): the host calls this in
@@ -429,7 +435,11 @@ impl McpManager {
     fn spawn_with_cwd(&self, cfg: &McpServerConfig) -> McpSpawnConfig {
         let mut spawn = cfg.spawn.clone();
         if spawn.cwd.is_none() {
-            spawn.cwd = self.default_cwd.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+            spawn.cwd = self
+                .default_cwd
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
         }
         spawn
     }

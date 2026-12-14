@@ -2182,7 +2182,12 @@ mod tests {
                 RunEvent::ToolCallFailed { tool_call_id, tool_name, .. }
                     if tool_call_id == "t1" && tool_name == "write_file"
             )));
-            assert!(log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_empty(), "工具不应被执行");
+            assert!(
+                log.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .is_empty(),
+                "工具不应被执行"
+            );
         }
 
         #[tokio::test]
@@ -2218,7 +2223,12 @@ mod tests {
                 &e.event,
                 RunEvent::ToolCallCompleted { tool_call_id, .. } if tool_call_id == "t1"
             )));
-            assert_eq!(log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).len(), 1);
+            assert_eq!(
+                log.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .len(),
+                1
+            );
         }
 
         #[tokio::test]
@@ -2260,7 +2270,12 @@ mod tests {
                 &e.event,
                 RunEvent::ToolCallFailed { error, .. } if error.contains("Blocked by a built-in safety rule")
             )));
-            assert!(log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_empty(), "工具不应被执行");
+            assert!(
+                log.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .is_empty(),
+                "工具不应被执行"
+            );
         }
 
         struct FixedPrecheck(Decision);
@@ -2302,7 +2317,13 @@ mod tests {
             .await;
 
             assert!(result.is_ok());
-            assert_eq!(log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).len(), 1, "precheck Allow 应直接执行");
+            assert_eq!(
+                log.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .len(),
+                1,
+                "precheck Allow 应直接执行"
+            );
             assert!(
                 !events
                     .iter()
@@ -2332,7 +2353,12 @@ mod tests {
             .await;
 
             assert!(result.is_ok());
-            assert!(log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_empty(), "precheck Deny 不应执行工具");
+            assert!(
+                log.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .is_empty(),
+                "precheck Deny 不应执行工具"
+            );
             assert!(
                 !events
                     .iter()
@@ -2370,7 +2396,12 @@ mod tests {
             .await;
 
             assert!(result.is_ok());
-            assert!(log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_empty(), "veto 必须优先于 precheck");
+            assert!(
+                log.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .is_empty(),
+                "veto 必须优先于 precheck"
+            );
             assert!(events.iter().any(|e| matches!(
                 &e.event,
                 RunEvent::ToolCallFailed { error, .. } if error.contains("Blocked by a built-in safety rule")
@@ -2411,7 +2442,12 @@ mod tests {
                 &e.event,
                 RunEvent::ToolCallCompleted { tool_call_id, .. } if tool_call_id == "t1"
             )));
-            assert_eq!(log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).len(), 1);
+            assert_eq!(
+                log.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .len(),
+                1
+            );
         }
 
         #[tokio::test]
@@ -2580,7 +2616,9 @@ mod tests {
             .await;
             result.expect("run should complete after auto-continue");
             assert_eq!(
-                log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).len(),
+                log.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .len(),
                 1,
                 "re-issued tool call must execute"
             );
@@ -2668,7 +2706,12 @@ mod tests {
             ));
 
             // The tool did execute
-            assert_eq!(log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).len(), 1);
+            assert_eq!(
+                log.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .len(),
+                1
+            );
 
             // Event order: started before completed, final RunCompleted
             assert_sequence_contiguous(&events);
@@ -2964,7 +3007,10 @@ mod tests {
             }
 
             fn queries(&self) -> Vec<(String, Option<crate::memory::MemoryScope>, usize)> {
-                self.queries.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+                self.queries
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone()
             }
         }
 
@@ -3034,7 +3080,11 @@ mod tests {
             assert_eq!(queries[0].1, None);
             assert_eq!(queries[0].2, DEFAULT_MEMORY_RECALL_LIMIT);
 
-            let systems = backend.systems.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+            let systems = backend
+                .systems
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
             assert!(!systems.is_empty());
             for system in &systems {
                 assert!(system.starts_with("你是通用助手"), "原 system prompt 在前");
@@ -3069,7 +3119,11 @@ mod tests {
             result.expect("run ok");
 
             assert_eq!(memory.queries()[0].2, 2);
-            let systems = backend.systems.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+            let systems = backend
+                .systems
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
             for system in &systems {
                 assert!(system.contains("- 一"));
                 assert!(system.contains("- 二"));
@@ -3095,7 +3149,11 @@ mod tests {
             .await;
             result.expect("run ok");
 
-            let systems = backend.systems.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+            let systems = backend
+                .systems
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
             assert!(!systems.is_empty());
             for system in &systems {
                 assert_eq!(*system, expected, "无命中 → 不加 section，逐字节一致");
@@ -3121,7 +3179,11 @@ mod tests {
             // Degrade path: the Run completes normally without memory.
             result.expect("run ok despite recall failure");
 
-            let systems = backend.systems.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+            let systems = backend
+                .systems
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
             for system in &systems {
                 assert_eq!(*system, expected, "recall 失败 → 降级无记忆");
             }
@@ -3147,7 +3209,11 @@ mod tests {
             .await;
             result.expect("run ok");
 
-            let systems = backend.systems.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+            let systems = backend
+                .systems
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
             for system in &systems {
                 let skill = system.find("ACTIVE SKILL").expect("skill section");
                 let memory = system.find("REMEMBERED CONTEXT").expect("memory section");
@@ -3174,7 +3240,11 @@ mod tests {
             .await;
             result.expect("run ok");
 
-            let systems = backend.systems.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+            let systems = backend
+                .systems
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
             assert!(!systems.is_empty());
             for system in &systems {
                 assert!(system.starts_with("你是通用助手"), "原 system prompt 在前");
@@ -3201,7 +3271,11 @@ mod tests {
             .await;
             result.expect("run ok");
 
-            let systems = backend.systems.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+            let systems = backend
+                .systems
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
             assert!(!systems.is_empty());
             for system in &systems {
                 assert_eq!(
@@ -3230,7 +3304,11 @@ mod tests {
             .await;
             result.expect("run ok");
 
-            let systems = backend.systems.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+            let systems = backend
+                .systems
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
             assert!(
                 systems.iter().all(|s| s.contains("ACTIVE SKILL: R")),
                 "依赖齐全 → 技能激活"
@@ -3282,7 +3360,11 @@ mod tests {
             .await;
             result.expect("run ok");
 
-            let systems = backend.systems.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+            let systems = backend
+                .systems
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
             assert!(!systems.is_empty());
             for system in &systems {
                 assert!(system.starts_with("你是通用助手"));
@@ -3578,7 +3660,12 @@ mod tests {
 
             assert!(result.is_ok());
             // The tool never executed
-            assert!(log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_empty(), "Deny 策略下不应执行");
+            assert!(
+                log.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .is_empty(),
+                "Deny 策略下不应执行"
+            );
             // The failure event carries the policy-denial copy, and no PermissionRequested was emitted
             assert!(events.iter().any(|e| matches!(
                 &e.event,
@@ -3609,7 +3696,13 @@ mod tests {
             .await;
 
             assert!(result.is_ok());
-            assert_eq!(log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).len(), 1, "批准后应执行");
+            assert_eq!(
+                log.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .len(),
+                1,
+                "批准后应执行"
+            );
             // The confirmation flow events are complete: requested → decided(allow) → completed
             let requested_idx = events
                 .iter()
@@ -3654,7 +3747,12 @@ mod tests {
             .await;
 
             assert!(result.is_ok());
-            assert!(log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_empty(), "用户拒绝后不应执行");
+            assert!(
+                log.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .is_empty(),
+                "用户拒绝后不应执行"
+            );
             assert!(events.iter().any(|e| matches!(
                 &e.event,
                 RunEvent::ToolCallFailed { error, .. } if error.contains("user denied authorization")
@@ -3765,7 +3863,13 @@ mod tests {
                 }
                 other => panic!("预期 MaxTurnsExceeded，实际: {other:?}"),
             }
-            assert_eq!(log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).len(), 20, "应恰好跑满 max_turns 轮");
+            assert_eq!(
+                log.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .len(),
+                20,
+                "应恰好跑满 max_turns 轮"
+            );
             assert!(events
                 .iter()
                 .any(|e| matches!(&e.event, RunEvent::RunFailed { .. })));
@@ -3836,7 +3940,12 @@ mod tests {
                 MessageContent::ToolResult { call_id, .. } => assert_eq!(call_id, "t2"),
                 other => panic!("预期 tool_result，实际: {other:?}"),
             }
-            assert_eq!(log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).len(), 2);
+            assert_eq!(
+                log.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .len(),
+                2
+            );
             // Both started events exist
             let started: Vec<_> = events
                 .iter()
@@ -4420,7 +4529,12 @@ mod tests {
             .await;
 
             assert!(result.is_ok(), "exactly-at-limit must still succeed");
-            assert_eq!(log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).len(), 3);
+            assert_eq!(
+                log.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .len(),
+                3
+            );
         }
 
         #[tokio::test]
@@ -4456,7 +4570,13 @@ mod tests {
                 ),
                 "the 4th execution must fail with the structured limit error"
             );
-            assert_eq!(log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).len(), 3, "only 3 tools actually ran");
+            assert_eq!(
+                log.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .len(),
+                3,
+                "only 3 tools actually ran"
+            );
             assert!(events.iter().any(|e| matches!(
                 &e.event,
                 RunEvent::RunFailed { error } if error.contains("tool-call budget")
@@ -4506,7 +4626,9 @@ mod tests {
 
             assert!(result.is_ok());
             assert_eq!(
-                log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).len(),
+                log.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .len(),
                 1,
                 "the denied call must not consume the budget; the allowed call executes"
             );
@@ -4703,7 +4825,9 @@ mod tests {
 
             assert!(matches!(result, Err(Error::RunDeadlineExceeded { .. })));
             assert_eq!(
-                log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).len(),
+                log.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .len(),
                 1,
                 "tool 1 completes within the budget; tool 2 is aborted before logging"
             );
@@ -4814,7 +4938,10 @@ mod tests {
                 _args: serde_json::Value,
                 _ctx: &ToolContext,
             ) -> Result<ToolOutput> {
-                self.log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push("started".into());
+                self.log
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push("started".into());
                 std::future::pending::<()>().await;
                 unreachable!("pending never resolves")
             }
@@ -4844,7 +4971,13 @@ mod tests {
                 token.clone(),
             ));
             wait_until(
-                || log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).last().map(String::as_str) == Some("started"),
+                || {
+                    log.lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .last()
+                        .map(String::as_str)
+                        == Some("started")
+                },
                 "等待工具进入挂起",
             )
             .await;
@@ -4856,7 +4989,9 @@ mod tests {
                 .unwrap();
             assert!(matches!(result, Err(Error::Cancelled)));
             assert_eq!(
-                log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).len(),
+                log.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .len(),
                 1,
                 "the tool never completed; it was aborted"
             );
@@ -4910,7 +5045,9 @@ mod tests {
                 .unwrap();
             assert!(matches!(result, Err(Error::Cancelled)));
             assert_eq!(
-                log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).len(),
+                log.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .len(),
                 0,
                 "tool saw the token, never completed"
             );
@@ -5178,7 +5315,11 @@ mod tests {
             .await;
             result.expect("应成功");
 
-            let systems = backend.systems.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+            let systems = backend
+                .systems
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
             assert_eq!(systems.len(), 3, "正常轮 + 压缩轮 + 最终轮");
             for system in &systems {
                 assert!(system.contains("ACTIVE SKILL: 投标文件助手"), "{system}");
@@ -5564,7 +5705,11 @@ mod tests {
             .await;
             result.expect("run ok");
 
-            let systems = backend.systems.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+            let systems = backend
+                .systems
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
             assert!(!systems.is_empty());
             for system in &systems {
                 assert!(system.starts_with("base prompt"));
@@ -5590,7 +5735,12 @@ mod tests {
             )
             .await;
             result.expect("run ok");
-            for system in backend.systems.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).iter() {
+            for system in backend
+                .systems
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+            {
                 assert_eq!(system, "base prompt");
             }
         }

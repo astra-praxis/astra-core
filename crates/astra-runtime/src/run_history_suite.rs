@@ -25,7 +25,10 @@ impl ModelBackend for AfterToolBackend {
     }
 
     async fn stream_completion(&self, req: ModelRequest) -> Result<DeltaStream> {
-        self.requests.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(req.messages);
+        self.requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(req.messages);
         match self.calls.fetch_add(1, Ordering::SeqCst) {
             0 => Ok(Box::pin(futures::stream::iter(vec![Ok(tool_call_delta(
                 "c1", "echo",
@@ -151,7 +154,10 @@ async fn old_tool_history_precedes_new_input_and_is_seen_by_new_run() {
         serde_json::to_value(&stored).unwrap(),
         serde_json::to_value(&messages).unwrap()
     );
-    let requests = backend.requests.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let requests = backend
+        .requests
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     assert_success(&requests[2]);
     assert_eq!(requests[2].len(), 4);
 }
@@ -225,7 +231,12 @@ async fn cancelled_multi_tool_turn_has_exactly_one_result_per_call() {
             ("c3", cancelled.as_str(), true)
         ]
     );
-    assert_eq!(log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).len(), 1);
+    assert_eq!(
+        log.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len(),
+        1
+    );
 }
 
 /// Concurrency: two approved calls execute concurrently (the later one is

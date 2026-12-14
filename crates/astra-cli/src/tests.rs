@@ -24,7 +24,10 @@ struct Fake {
 #[async_trait::async_trait]
 impl ModelBackend for Fake {
     async fn stream_completion(&self, request: ModelRequest) -> astra_error::Result<DeltaStream> {
-        self.requests.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(request);
+        self.requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(request);
         if self.pending {
             return Ok(Box::pin(futures::stream::pending()));
         }
@@ -99,7 +102,10 @@ async fn fake_backend_runs_and_restores_sqlite_history() {
     assert_eq!(restored.thinking(), (Some(false), Some("high".into())));
     assert!(restored.history_len() >= 2);
     run(&restored, "second").await;
-    let requests = backend.requests.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let requests = backend
+        .requests
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     assert!(requests[1].messages.len() > requests[0].messages.len());
     assert_eq!(requests[1].thinking.enabled, Some(false));
 }

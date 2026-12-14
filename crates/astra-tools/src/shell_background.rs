@@ -116,7 +116,12 @@ struct Task {
 
 impl Task {
     fn status_label(&self) -> &'static str {
-        if self.exit.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_some() {
+        if self
+            .exit
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some()
+        {
             "exited"
         } else {
             "running"
@@ -179,7 +184,10 @@ impl ProcessManager {
     /// another scope (same not-found semantics, no existence leak).
     /// Module-private: exposes the private `Task` type.
     fn lookup(&self, id: u64) -> Option<Arc<Task>> {
-        let tasks = self.tasks.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let tasks = self
+            .tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let t = tasks.get(&id)?;
         self.visible(&t.scope).then(|| Arc::clone(t))
     }
@@ -187,7 +195,10 @@ impl ProcessManager {
     /// Scoped entries for listing (id → task), visibility-filtered.
     /// Module-private: exposes the private `Task` type.
     fn entries(&self) -> Vec<(u64, Arc<Task>)> {
-        let tasks = self.tasks.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let tasks = self
+            .tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         tasks
             .iter()
             .filter(|(_, t)| self.visible(&t.scope))
@@ -199,18 +210,31 @@ impl ProcessManager {
     /// Public for the astra-task `ShellTaskBackend` start path.
     pub fn spawn(&self, command: &str, root: &std::path::Path) -> Result<u64> {
         {
-            let mut tasks = self.tasks.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut tasks = self
+                .tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             // The cap bounds CONCURRENTLY ALIVE processes, not history: count
             // only tasks whose exit has not been observed yet. Exited entries
             // stay in the map (post-exit shell_status / exit-code queries),
             // but are evicted oldest-first to keep room for new spawns.
             let alive = tasks
                 .values()
-                .filter(|t| t.exit.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_none())
+                .filter(|t| {
+                    t.exit
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .is_none()
+                })
                 .count();
             let mut exited: Vec<u64> = tasks
                 .iter()
-                .filter(|(_, t)| t.exit.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_some())
+                .filter(|(_, t)| {
+                    t.exit
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .is_some()
+                })
                 .map(|(id, _)| *id)
                 .collect();
             exited.sort_unstable();
@@ -267,7 +291,10 @@ impl ProcessManager {
                 loop {
                     match tokio::io::AsyncReadExt::read(&mut out, &mut buf).await {
                         Ok(0) | Err(_) => break,
-                        Ok(n) => log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).append(&buf[..n]),
+                        Ok(n) => log
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .append(&buf[..n]),
                     }
                 }
             });
@@ -280,7 +307,10 @@ impl ProcessManager {
                 loop {
                     match tokio::io::AsyncReadExt::read(&mut err, &mut buf).await {
                         Ok(0) | Err(_) => break,
-                        Ok(n) => log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).append(&buf[..n]),
+                        Ok(n) => log
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .append(&buf[..n]),
                     }
                 }
             });
@@ -356,7 +386,14 @@ impl ProcessManager {
 
     /// Kill everything still alive; called on app exit (Drop).
     fn kill_all(&self) {
-        let ids: Vec<u64> = { self.tasks.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).keys().copied().collect() };
+        let ids: Vec<u64> = {
+            self.tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .keys()
+                .copied()
+                .collect()
+        };
         for id in ids {
             self.kill(id);
         }
@@ -372,7 +409,12 @@ impl ProcessManager {
                 command: t.command.clone(),
                 project_root: t.project_root.display().to_string(),
                 status: t.status_label().to_string(),
-                exit_code: t.exit.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_ref().and_then(|e| e.code),
+                exit_code: t
+                    .exit
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .as_ref()
+                    .and_then(|e| e.code),
                 runtime_secs: t.started_at.elapsed().as_secs(),
             })
             .collect()
@@ -382,7 +424,12 @@ impl ProcessManager {
     /// Scope-checked: another scope's task reads as not-found.
     pub fn full_log(&self, id: u64) -> Option<String> {
         let t = self.lookup(id)?;
-        let bytes = t.log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).read_since(0).1;
+        let bytes = t
+            .log
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .read_since(0)
+            .1;
         Some(astra_process::decode_bytes(&bytes))
     }
 
@@ -390,7 +437,10 @@ impl ProcessManager {
     /// `None` = unknown id (or another scope's task).
     pub fn exit_status(&self, id: u64) -> Option<ProcessExit> {
         let t = self.lookup(id)?;
-        let exit = t.exit.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let exit = t
+            .exit
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         Some(
             exit.as_ref()
                 .map_or(ProcessExit::Running, |e| ProcessExit::Exited(e.code)),
@@ -583,8 +633,14 @@ impl AgentTool for ShellBackground {
         tokio::time::sleep(READ_GRACE).await;
         let (label, first_logs) = match self.manager.lookup(id) {
             Some(t) => {
-                let (start, bytes) = t.log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).read_since(0);
-                *t.read_cursor.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = start + bytes.len() as u64;
+                let (start, bytes) = t
+                    .log
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .read_since(0);
+                *t.read_cursor
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = start + bytes.len() as u64;
                 (t.status_label(), lossy_capped(&bytes))
             }
             None => ("running", String::new()),
@@ -656,7 +712,10 @@ impl AgentTool for ShellStatus {
                     return Err(Error::tool("shell_status", format!("task not found: {id}")));
                 };
                 let (status_line, logs) = {
-                    let exit = task.exit.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let exit = task
+                        .exit
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
                     let runtime = task.started_at.elapsed().as_secs();
                     let status_line = match &*exit {
                         Some(info) => format!(
@@ -670,10 +729,21 @@ impl AgentTool for ShellStatus {
                     let cursor = if want_all {
                         0
                     } else {
-                        *task.read_cursor.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                        *task
+                            .read_cursor
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
                     };
-                    let (start, bytes) = task.log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).read_since(cursor);
-                    *task.read_cursor.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = start + bytes.len() as u64;
+                    let (start, bytes) = task
+                        .log
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .read_since(cursor);
+                    *task
+                        .read_cursor
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                        start + bytes.len() as u64;
                     (status_line, lossy_capped(&bytes))
                 };
                 let mut summary = status_line;
@@ -748,9 +818,17 @@ impl AgentTool for ShellKill {
         // Give the reaper a moment so the reply reflects the final state.
         tokio::time::sleep(Duration::from_millis(150)).await;
         let status = {
-            let tasks = self.manager.tasks.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let tasks = self
+                .manager
+                .tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             match tasks.get(&id) {
-                Some(t) => match &*t.exit.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) {
+                Some(t) => match &*t
+                    .exit
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                {
                     Some(info) => format!(
                         "task {id} stopped ({})",
                         info.code
@@ -892,10 +970,18 @@ mod tests {
         // Wait for the reaper to record exit.
         for _ in 0..50 {
             {
-                let tasks = mgr.tasks.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let tasks = mgr
+                    .tasks
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if tasks
                     .get(&id)
-                    .map(|t| t.exit.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_some())
+                    .map(|t| {
+                        t.exit
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .is_some()
+                    })
                     .unwrap_or(false)
                 {
                     break;
@@ -1124,10 +1210,18 @@ mod tests {
 
         for _ in 0..50 {
             {
-                let tasks = mgr.tasks.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let tasks = mgr
+                    .tasks
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if tasks
                     .get(&id)
-                    .map(|t| t.exit.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_some())
+                    .map(|t| {
+                        t.exit
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .is_some()
+                    })
                     .unwrap_or(false)
                 {
                     break;
@@ -1136,10 +1230,18 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let exited = {
-            let tasks = mgr.tasks.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let tasks = mgr
+                .tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             tasks
                 .get(&id)
-                .map(|t| t.exit.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_some())
+                .map(|t| {
+                    t.exit
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .is_some()
+                })
                 .unwrap_or(false)
         };
         assert!(exited, "task must reach exited state after kill");
@@ -1159,7 +1261,10 @@ mod tests {
             assert!(!err.is_empty(), "veto must reject {cmd}");
         }
         assert!(
-            mgr.tasks.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_empty(),
+            mgr.tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty(),
             "no task spawned on veto"
         );
     }
@@ -1206,18 +1311,32 @@ mod tests {
         }
         // Wait until every entry has been reaped as exited.
         for _ in 0..100 {
-            let all_exited = mgr
-                .tasks
-                .lock()
-                .unwrap()
-                .values()
-                .all(|t| t.exit.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_some());
-            if all_exited && mgr.tasks.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).len() >= 16 {
+            let all_exited = mgr.tasks.lock().unwrap().values().all(|t| {
+                t.exit
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .is_some()
+            });
+            if all_exited
+                && mgr
+                    .tasks
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .len()
+                    >= 16
+            {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert_eq!(mgr.tasks.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).len(), 16, "history preserved");
+        assert_eq!(
+            mgr.tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len(),
+            16,
+            "history preserved"
+        );
         // Without eviction this spawn would fail with "limit reached".
         let out = content(
             tool.call(json!({ "command": "echo ok" }), &ctx())
@@ -1226,7 +1345,13 @@ mod tests {
         );
         assert!(out.contains("task_id="), "spawn must succeed, got: {out}");
         // At least one exited entry was evicted to make room.
-        assert!(mgr.tasks.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).len() <= 16);
+        assert!(
+            mgr.tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len()
+                <= 16
+        );
     }
 
     /// A reaper probe error must record an unknown exit instead of leaving

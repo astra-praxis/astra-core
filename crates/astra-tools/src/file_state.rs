@@ -78,20 +78,23 @@ impl FileStateCache {
             content_hash: hash_bytes(content),
         };
         self.versions
-            .write().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(path.to_path_buf(), version);
     }
 
     pub fn is_registered(&self, path: &Path) -> bool {
         self.versions
-            .read().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .contains_key(path)
     }
 
     pub fn check(&self, path: &Path, current_content: &[u8]) -> StateCheck {
         let versions = self
             .versions
-            .read().unwrap_or_else(|poisoned| poisoned.into_inner());
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         match versions.get(path) {
             None => StateCheck::Unregistered,
             Some(v) if v.content_hash == hash_bytes(current_content) => StateCheck::Consistent,
@@ -104,12 +107,14 @@ impl FileStateCache {
     pub fn set_change_tracker(&self, tracker: Arc<ChangeTracker>) {
         *self
             .tracker
-            .write().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(tracker);
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(tracker);
     }
 
     pub(crate) fn change_tracker(&self) -> Option<Arc<ChangeTracker>> {
         self.tracker
-            .read().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
     }
 
@@ -145,7 +150,8 @@ impl FileStateCache {
     /// Drop the baseline (e.g. the file was moved or deleted).
     pub fn remove(&self, path: &Path) {
         self.versions
-            .write().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(path);
     }
 
@@ -430,7 +436,11 @@ mod tests {
             let guard = cache.lock_path(&key(&format!("many-{i}.txt"))).await;
             drop(guard);
         }
-        let len = cache.locks.read().unwrap_or_else(|poisoned| poisoned.into_inner()).len();
+        let len = cache
+            .locks
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len();
         assert!(len <= 513, "stale lock entries must be pruned, got {len}");
         // A held lock must never be pruned out from under its holder.
         let held = cache.lock_path(&key("held.txt")).await;
@@ -438,7 +448,11 @@ mod tests {
             let guard = cache.lock_path(&key(&format!("more-{i}.txt"))).await;
             drop(guard);
         }
-        assert!(cache.locks.read().unwrap_or_else(|poisoned| poisoned.into_inner()).contains_key(&key("held.txt")));
+        assert!(cache
+            .locks
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(&key("held.txt")));
         drop(held);
     }
 

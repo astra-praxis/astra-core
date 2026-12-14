@@ -1912,7 +1912,10 @@ mod tests {
         // Poison the mutex: panic while the guard is held.
         let h = Arc::clone(&history);
         let _ = std::thread::spawn(move || {
-            let _guard = h.snapshots.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _guard = h
+                .snapshots
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             panic!("simulated panic while holding the edit history lock");
         })
         .join();

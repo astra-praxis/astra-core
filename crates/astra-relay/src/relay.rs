@@ -658,7 +658,12 @@ mod tests {
 
     async fn wait_slot(slot: &StdMutex<Option<u16>>) -> u16 {
         for _ in 0..200 {
-            if let Some(port) = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_ref().copied() {
+            if let Some(port) = slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_ref()
+                .copied()
+            {
                 return port;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
