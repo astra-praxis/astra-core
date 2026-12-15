@@ -18,6 +18,19 @@
 //!    style the model already sees. Unix filenames may legally contain `\`,
 //!    so unix strings pass through untouched.
 //!
+//! Scope boundary: this guard only sees arguments that parsed as JSON.
+//! Invalid escapes (`\d`, `\U`, …) are rejected by serde_json at the model
+//! adapter, which drops the whole tool call before any tool runs — so they
+//! never surface as tool errors. Only *valid* escapes (`\t`, `\n`, `\b`,
+//! `\f`, `\r`) corrupt silently and reach this guard; preventing the model
+//! from emitting raw backslashes at all is the schema descriptions' job
+//! (every path parameter asks for '/' separators).
+//!
+//! Normalized output is always re-validated by `ensure_within_root` at the
+//! call sites: separator rewriting preserves absoluteness, so absolute paths
+//! outside the project root are still rejected — normalization never
+//! weakens the containment boundary.
+//!
 //! `ensure_within_root` remains the sole security boundary; this module only
 //! normalizes spelling and rejects obviously corrupted arguments before it.
 

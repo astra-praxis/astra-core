@@ -2192,6 +2192,31 @@ mod tests {
         assert!(root.join("docs/new.md").exists());
     }
 
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn move_path_rejects_normalized_absolute_path_outside_root() {
+        // Separator normalization preserves absoluteness, so an absolute
+        // backslash path outside the project root must still hit the
+        // `ensure_within_root` containment check (PathEscape), not slip
+        // through as a "normalized" relative path.
+        let root = tmp_root("move-win-esc");
+        let outside = tmp_root("move-win-esc-outside");
+        std::fs::write(outside.join("secret.txt"), "x").unwrap();
+        let outside_abs = outside.join("secret.txt").display().to_string();
+
+        let tool = MovePath {
+            root: root.clone(),
+            cache: test_cache(),
+            texts: test_texts(),
+        };
+        let err = tool
+            .call(json!({"from": outside_abs, "to": "stolen.txt"}), &ctx())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::PathEscape(_)), "got: {err:?}");
+        assert!(!root.join("stolen.txt").exists());
+    }
+
     #[tokio::test]
     async fn copy_path_rejects_control_character_path() {
         let root = tmp_root("copy-ctrl");
