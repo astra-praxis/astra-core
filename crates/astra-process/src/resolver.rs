@@ -288,7 +288,11 @@ async fn shell_resolve_windows(program: &str) -> Option<String> {
         return None;
     }
     let shell = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into());
-    let output = tokio::process::Command::new(&shell)
+    // `where` runs through console-subsystem cmd.exe: suppress the transient
+    // console window when the host is a GUI process (Windows only).
+    let mut command = tokio::process::Command::new(&shell);
+    crate::hide_console_window(&mut command);
+    let output = command
         .arg("/C")
         .arg(format!("where {program}"))
         .stdin(std::process::Stdio::null())

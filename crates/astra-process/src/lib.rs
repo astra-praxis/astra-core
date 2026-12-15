@@ -61,6 +61,22 @@ pub fn hide_console_window(cmd: &mut tokio::process::Command) {
     }
 }
 
+/// std counterpart of [`hide_console_window`]: the synchronous probe helpers
+/// (shell / OS version detection) build `std::process::Command`, which does
+/// not fit the tokio-typed helper. Same flag, same "no-op elsewhere" rule.
+pub fn hide_console_window_std(cmd: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
+
 /// Same as [`resolve`] but without shell probing, for synchronous callers.
 /// Only the filesystem tiers run (host PATH + fallback dirs + shim dirs);
 /// an unresolved bare name is returned as-is and not negatively cached (the

@@ -399,6 +399,9 @@ fn probe_shell_version(shell: &Shell) -> Option<String> {
             cmd.args(["/C", "ver"]);
         }
     }
+    // Console-subsystem probe from a GUI host: suppress the transient
+    // console window on Windows (no-op elsewhere).
+    crate::hide_console_window_std(&mut cmd);
     let output = cmd
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -426,7 +429,9 @@ fn probe_os_version() -> Option<String> {
             .iter()
             .map(PathBuf::from)
             .find(|p| p.is_file())?;
-        let output = Command::new(uname)
+        let mut cmd = Command::new(uname);
+        crate::hide_console_window_std(&mut cmd);
+        let output = cmd
             .arg("-sr")
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -438,7 +443,9 @@ fn probe_os_version() -> Option<String> {
     #[cfg(windows)]
     {
         let powershell = find_windows_powershell()?;
-        let output = Command::new(powershell)
+        let mut cmd = Command::new(powershell);
+        crate::hide_console_window_std(&mut cmd);
+        let output = cmd
             .args([
                 "-NoProfile",
                 "-NonInteractive",
