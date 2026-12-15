@@ -1,6 +1,6 @@
 # Astra SDK 文档（嵌入方指南）
 
-> 适用版本：0.1.1 ｜ 最后更新：2026-10-30
+> 适用版本：0.2.0 ｜ 最后更新：2026-10-30
 >
 > 验证状态：SDK 嵌入面已通过三层实证——offline 示例 8 场景（MockBackend）、
 > live smoke（真实模型 + 真实工具调用）、CLI E2E（同一运行时链路完成 26 分钟
@@ -73,7 +73,7 @@ gate（fs / net / shell / skills），最小嵌入只拉需要的。
 ```toml
 # Cargo.toml —— 宿主只依赖 astra-agent 门面（crates.io 一行；开发内核时用 [patch.crates-io] 指到本地）
 [dependencies]
-astra-agent = "0.1.1"
+astra-agent = "0.2.0"
 
 # 文档示例隐含需要的宿主侧依赖
  tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

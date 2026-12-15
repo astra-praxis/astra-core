@@ -1,17 +1,19 @@
 [package]
 name = "astra-memory-provider"
-version = "0.1.1"
-edition = "2021"
-license = "Apache-2.0"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+# keywords 与 workspace 默认不同（memory 领域词），保持本地不继承
 keywords = ["agent", "memory", "ai"]
-categories = ["development-tools"]
-repository = "https://github.com/astra-praxis/astra-core"
+categories.workspace = true
+repository.workspace = true
 description = "Thin adapter implementing astra-core's frozen MemoryProvider on top of the astra-memory engine"
 
 [dependencies]
-astra-core = { package = "astra-runtime", path = "../astra-runtime", version = "0.1.1" }
-astra-error = { path = "../astra-error", version = "0.1.1" }
-astra-memory = { path = "../astra-memory", version = "0.1.1" }
+# 重命名继承：workspace 端 astra-core 条目 = package astra-runtime
+astra-core.workspace = true
+astra-error.workspace = true
+astra-memory.workspace = true
 async-trait = "0.1"
 serde_json = "1"
 

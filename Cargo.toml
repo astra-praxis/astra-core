@@ -32,7 +32,7 @@ strip = "none"
 # Shared package metadata: every crate inherits these, so a release version
 # bump touches exactly one line here.
 [workspace.package]
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
 keywords = ["agent", "llm", "runtime", "tools"]
@@ -40,27 +40,29 @@ categories = ["development-tools"]
 repository = "https://github.com/astra-praxis/astra-core"
 
 [workspace.dependencies]
-astra-agent = { path = ".", version = "0.1.1" }
-astra-error = { path = "crates/astra-error", version = "0.1.1" }
-astra-events = { path = "crates/astra-events", version = "0.1.1" }
-astra-local = { path = "crates/astra-local", version = "0.1.1" }
-astra-model = { path = "crates/astra-model", version = "0.1.1" }
-astra-permission = { path = "crates/astra-permission", version = "0.1.1" }
-astra-process = { path = "crates/astra-process", version = "0.1.1" }
-astra-skill = { path = "crates/astra-skill", version = "0.1.1" }
-astra-tools = { path = "crates/astra-tools", version = "0.1.1" }
-astra-runtime = { path = "crates/astra-runtime", version = "0.1.1" }
-astra-store-sqlite = { path = "crates/astra-store-sqlite", version = "0.1.1" }
-astra-config = { path = "crates/astra-config", version = "0.1.1" }
-astra-memory = { path = "crates/astra-memory", version = "0.1.1" }
-astra-memory-provider = { path = "crates/astra-memory-provider", version = "0.1.1" }
-astra-relay = { path = "crates/astra-relay", version = "0.1.1" }
-astra-daemon = { path = "crates/astra-daemon", version = "0.1.1" }
-astra-cli = { path = "crates/astra-cli", version = "0.1.1" }
-astra-workspace = { path = "crates/astra-workspace", version = "0.1.1" }
-astra-mcp = { path = "crates/astra-mcp", version = "0.1.1" }
-astra-task = { path = "crates/astra-task", version = "0.1.1" }
-astra-generation = { path = "crates/astra-generation", version = "0.1.1" }
+astra-agent = { path = ".", version = "0.2.0" }
+astra-error = { path = "crates/astra-error", version = "0.2.0" }
+astra-events = { path = "crates/astra-events", version = "0.2.0" }
+astra-local = { path = "crates/astra-local", version = "0.2.0" }
+astra-model = { path = "crates/astra-model", version = "0.2.0" }
+astra-permission = { path = "crates/astra-permission", version = "0.2.0" }
+astra-process = { path = "crates/astra-process", version = "0.2.0" }
+astra-skill = { path = "crates/astra-skill", version = "0.2.0" }
+astra-tools = { path = "crates/astra-tools", version = "0.2.0" }
+astra-runtime = { path = "crates/astra-runtime", version = "0.2.0" }
+# astra-memory-provider 对 runtime 的重命名依赖（astra-core = package astra-runtime），供成员继承
+astra-core = { package = "astra-runtime", path = "crates/astra-runtime", version = "0.2.0" }
+astra-store-sqlite = { path = "crates/astra-store-sqlite", version = "0.2.0" }
+astra-config = { path = "crates/astra-config", version = "0.2.0" }
+astra-memory = { path = "crates/astra-memory", version = "0.2.0" }
+astra-memory-provider = { path = "crates/astra-memory-provider", version = "0.2.0" }
+astra-relay = { path = "crates/astra-relay", version = "0.2.0" }
+astra-daemon = { path = "crates/astra-daemon", version = "0.2.0" }
+astra-cli = { path = "crates/astra-cli", version = "0.2.0" }
+astra-workspace = { path = "crates/astra-workspace", version = "0.2.0" }
+astra-mcp = { path = "crates/astra-mcp", version = "0.2.0" }
+astra-task = { path = "crates/astra-task", version = "0.2.0" }
+astra-generation = { path = "crates/astra-generation", version = "0.2.0" }
 
 [package]
 name = "astra-agent"

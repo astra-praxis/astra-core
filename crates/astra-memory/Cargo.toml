@@ -1,11 +1,12 @@
 [package]
 name = "astra-memory"
-version = "0.1.1"
-edition = "2021"
-license = "Apache-2.0"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+# keywords 与 workspace 默认不同（memory 领域词），保持本地不继承
 keywords = ["agent", "memory", "ai"]
-categories = ["development-tools"]
-repository = "https://github.com/astra-praxis/astra-core"
+categories.workspace = true
+repository.workspace = true
 description = "User-owned, locally encrypted long-term AI memory for the Astra ecosystem: incremental session compression, provenance-tracked memories and relation-based recall"
 
 [dependencies]
