@@ -216,6 +216,22 @@ impl GenerationOutput {
     }
 }
 
+/// Read-side access to persisted generation assets, used by tools that turn
+/// stored media outputs into inline chat content (see
+/// `astra-core/docs/MULTIMODAL.md` §4).
+///
+/// The trait is deliberately minimal: implementations answer one question —
+/// "give me the bytes behind this storage id". Ownership and path-safety
+/// checks stay with the host storage layer; an `Err` result means the asset
+/// is unknown, unreadable or exceeds the storage budget, and callers must
+/// report the failure explicitly instead of dropping the reference silently.
+#[async_trait::async_trait]
+pub trait AssetSource: Send + Sync {
+    /// Loads the full bytes of a persisted asset by storage id.
+    /// Err = unknown id, unreadable asset, or over the storage budget.
+    async fn load(&self, asset_id: &str) -> Result<Vec<u8>, String>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

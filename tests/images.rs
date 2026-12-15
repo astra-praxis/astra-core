@@ -600,25 +600,67 @@ async fn public_image_budget_uses_compacted_view_and_counts_tool_images() {
     )
     .await
     .unwrap();
-    let before = json!(thread.messages());
-    let (tx, rx) = mpsc::channel(32);
-    let error = thread
-        .try_send_content(vec![MessageContent::Image { image: image() }; 4], tx)
-        .err()
-        .unwrap();
-    assert!(error.to_string().contains("count budget"));
-    assert!(drain_events(rx).await.is_empty());
-    assert_eq!(json!(thread.messages()), before);
-    assert_eq!(store.messages(&record.id).await.unwrap().len(), 8);
+    // Compaction drops the pre-compaction user images from the view, and the
+    // budget-selected admission keeps the send working: fresh user uploads
+    // keep priority, while the stale tool image yields in the request view
+    // only — history keeps it persisted for later on-demand reads.
     let (tx, rx) = mpsc::channel(32);
     thread
-        .try_send_content(vec![MessageContent::Image { image: image() }; 3], tx)
+        .try_send_content(vec![MessageContent::Image { image: image() }; 4], tx)
         .unwrap();
     let events = drain_events(rx).await;
     assert!(!events
         .iter()
         .any(|e| matches!(e.event, RunEvent::RunFailed { .. })));
-    assert_eq!(backend.requests.lock().unwrap().len(), 1);
+    let (view_user_images, view_tool_images, request_count) = {
+        let requests = backend.requests.lock().unwrap();
+        let count_in_view = |pred: fn(&MessageContent) -> bool| {
+            requests
+                .iter()
+                .flat_map(|r| r.messages.iter())
+                .map(|m| m.content.iter().filter(|p| pred(p)).count())
+                .sum::<usize>()
+        };
+        let user_images = count_in_view(|p| matches!(p, MessageContent::Image { .. }));
+        let tool_images = count_in_view(|p| matches!(p, MessageContent::ToolImage { .. }));
+        (user_images, tool_images, requests.len())
+    };
+    assert_eq!(request_count, 1);
+    assert_eq!(
+        view_user_images, 4,
+        "the four fresh user uploads reach the model"
+    );
+    assert_eq!(
+        view_tool_images, 0,
+        "the stale tool image yields in the view only"
+    );
+    let stored = store.messages(&record.id).await.unwrap();
+    assert_eq!(stored.len(), 10);
+    assert_eq!(
+        stored
+            .iter()
+            .map(|m| {
+                m.message
+                    .content
+                    .iter()
+                    .filter(|p| matches!(p, MessageContent::ToolImage { .. }))
+                    .count()
+            })
+            .sum::<usize>(),
+        1,
+        "history keeps the persisted tool image"
+    );
+    // Genuine user-upload overflow still fails loudly: the view now holds 7
+    // user images, nothing can yield for them, and no run may start.
+    let before = json!(thread.messages());
+    let (tx, rx) = mpsc::channel(32);
+    let error = thread
+        .try_send_content(vec![MessageContent::Image { image: image() }; 3], tx)
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("count budget"));
+    assert!(drain_events(rx).await.is_empty());
+    assert_eq!(json!(thread.messages()), before);
     assert_eq!(store.messages(&record.id).await.unwrap().len(), 10);
 }
 

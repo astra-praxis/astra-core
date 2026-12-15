@@ -643,9 +643,13 @@ async fn run_loop(
             }
         }
 
-        // Validate before either completion or compaction; never silently lose images.
+        // Validate before either completion or compaction; never silently lose
+        // images. The per-request budget is enforced by selection (user images
+        // first, tool images newest-first, view-only — history is untouched);
+        // genuine overflows that selection cannot fix (more user uploads than
+        // the whole budget) still fail loudly here.
         if let Err(error) = astra_model::image::validate_images(
-            &request_view(messages),
+            &select_image_view(&request_view(messages)),
             backend.capabilities().vision,
         ) {
             emit!(RunEvent::RunFailed {
@@ -694,7 +698,11 @@ async fn run_loop(
         let model_request_started = std::time::Instant::now();
         let request = ModelRequest {
             system: system_prompt.clone(),
-            messages: model_request_view(messages, &config.texts, compact_threshold),
+            messages: select_image_view(&model_request_view(
+                messages,
+                &config.texts,
+                compact_threshold,
+            )),
             tools: registry.definitions(),
             temperature: config.temperature,
             max_tokens: config.max_tokens,
@@ -1195,11 +1203,14 @@ async fn run_loop(
                 let (call_ix, result) = completed;
                 let call = &pending_calls[call_ix];
 
-                // Image outputs are validated before being accepted (same gate
-                // as sequential execution); outputs completed earlier in this
-                // batch are included so the image-count budget still spans the
-                // whole turn.
-                let exec_result = result.and_then(|output| {
+                // Vision gate + budget-aware acceptance (MULTIMODAL.md §4/D8):
+                // images are attached only while the per-request budget
+                // allows; user uploads keep priority. An over-budget inline
+                // never invalidates the tool result — the surplus is dropped
+                // from the attachment, reported in the output text, and stays
+                // available as artifacts. Outputs completed earlier in this
+                // batch count toward the same budget.
+                let exec_result = result.and_then(|mut output| {
                     if !output.images.is_empty() {
                         let mut view = request_view(messages);
                         for earlier_ix in 0..call_ix {
@@ -1225,20 +1236,50 @@ async fn run_loop(
                                 });
                             }
                         }
-                        view.push(ChatMessage {
-                            role: Role::User,
-                            content: output
-                                .images
-                                .iter()
-                                .cloned()
-                                .map(|image| MessageContent::ToolImage {
-                                    call_id: call.id.clone(),
-                                    image,
-                                })
-                                .collect(),
-                        });
-                        astra_model::image::validate_images(&view, backend.capabilities().vision)
-                            .map_err(|e| Error::tool(&call.name, e.to_string()))?;
+                        // This output is the newest ToolImage block: selection
+                        // priority hands it the remaining budget first, so the
+                        // kept count is decided by user uploads alone.
+                        let user_images: usize = view
+                            .iter()
+                            .map(|m| {
+                                m.content
+                                    .iter()
+                                    .filter(|p| matches!(p, MessageContent::Image { .. }))
+                                    .count()
+                            })
+                            .sum();
+                        let budget =
+                            astra_model::image::MAX_IMAGES_PER_REQUEST.saturating_sub(user_images);
+                        let kept = output.images.len().min(budget);
+                        if kept < output.images.len() {
+                            let rejected = output.images.len() - kept;
+                            output.images.truncate(kept);
+                            output.content.push_str(&format!(
+                                "\n{rejected} image(s) not attached to this reply: \
+                                 per-request image budget exhausted (user-provided \
+                                 images keep priority); the images remain available \
+                                 as artifacts — load one on demand with read_file"
+                            ));
+                        }
+                        if kept > 0 {
+                            view.push(ChatMessage {
+                                role: Role::User,
+                                content: output
+                                    .images
+                                    .iter()
+                                    .cloned()
+                                    .map(|image| MessageContent::ToolImage {
+                                        call_id: call.id.clone(),
+                                        image,
+                                    })
+                                    .collect(),
+                            });
+                        }
+                        astra_model::image::validate_images(
+                            &select_image_view(&view),
+                            backend.capabilities().vision,
+                        )
+                        .map_err(|e| Error::tool(&call.name, e.to_string()))?;
                     }
                     Ok(output)
                 });
@@ -1499,6 +1540,93 @@ pub(crate) fn request_view(messages: &[ChatMessage]) -> Vec<ChatMessage> {
     let mut view = retained_user_messages_before(messages, ix);
     view.extend_from_slice(&messages[ix..]);
     view
+}
+
+/// Per-request image budget selection (MULTIMODAL.md §2 "budget retention").
+///
+/// Three layers, three rules: the persistent history is never modified, the
+/// model request view is selected within [`astra_model::image::
+/// MAX_IMAGES_PER_REQUEST`], and artifacts (held outside this function) stay
+/// complete. Selection priority: user uploads (`MessageContent::Image`) are
+/// always kept; the remaining budget is filled with `ToolImage` content
+/// newest-first (a fresh on-demand read outranks older generated images),
+/// keeping the front blocks of a partially-kept message so inline order
+/// matches what the producing tool reported.
+///
+/// The function is idempotent and view-only: an already-selected view passes
+/// through unchanged. Genuine overflows selection cannot fix (more user
+/// uploads than the whole budget) are left in place for `validate_images` to
+/// reject loudly — never silently stripped.
+pub(crate) fn select_image_view(view: &[ChatMessage]) -> Vec<ChatMessage> {
+    let user_images: usize = view
+        .iter()
+        .map(|m| {
+            m.content
+                .iter()
+                .filter(|p| matches!(p, MessageContent::Image { .. }))
+                .count()
+        })
+        .sum();
+    let mut remaining = astra_model::image::MAX_IMAGES_PER_REQUEST.saturating_sub(user_images);
+
+    // Pass 1 (newest-first): decide how many ToolImage blocks each message keeps.
+    let mut keep = vec![0usize; view.len()];
+    for (ix, message) in view.iter().enumerate().rev() {
+        if remaining == 0 {
+            break;
+        }
+        let tool_images = message
+            .content
+            .iter()
+            .filter(|p| matches!(p, MessageContent::ToolImage { .. }))
+            .count();
+        if tool_images == 0 {
+            continue;
+        }
+        let kept = tool_images.min(remaining);
+        keep[ix] = kept;
+        remaining -= kept;
+    }
+
+    // Pass 2: rebuild only the messages whose ToolImage blocks were trimmed.
+    let mut out = Vec::with_capacity(view.len());
+    for (ix, message) in view.iter().enumerate() {
+        let tool_images = message
+            .content
+            .iter()
+            .filter(|p| matches!(p, MessageContent::ToolImage { .. }))
+            .count();
+        if tool_images == 0 || keep[ix] == tool_images {
+            out.push(message.clone());
+            continue;
+        }
+        let mut kept = keep[ix];
+        let content: Vec<MessageContent> = message
+            .content
+            .iter()
+            .filter(|p| match p {
+                MessageContent::ToolImage { .. } => {
+                    if kept > 0 {
+                        kept -= 1;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                _ => true,
+            })
+            .cloned()
+            .collect();
+        // A message that lost every image and has nothing else left is
+        // omitted entirely; tool results always survive (D8).
+        if !content.is_empty() {
+            out.push(ChatMessage {
+                role: message.role,
+                content,
+            });
+        }
+    }
+    out
 }
 
 /// Model-facing view: the trimmed history plus zero-cost micro-compaction.
@@ -1959,7 +2087,11 @@ async fn compact_context(
     // The summary request also benefits from micro-compaction: stale large
     // tool outputs are folded to hints before they reach the summarizer,
     // keeping the compaction request inside the model's context window.
-    let mut req_messages = micro_compact_view(request_view(messages), &config.texts);
+    // Budget-selected like any model request, so an image-heavy history
+    // cannot make every compaction attempt fail at the provider's
+    // per-request validation.
+    let mut req_messages =
+        micro_compact_view(select_image_view(&request_view(messages)), &config.texts);
     req_messages.push(ChatMessage {
         role: Role::User,
         content: vec![MessageContent::text(
@@ -3900,6 +4032,215 @@ mod tests {
             let run_ids: std::collections::HashSet<_> =
                 events.iter().map(|e| e.run_id.clone()).collect();
             assert_eq!(run_ids.len(), 1);
+        }
+
+        // ===== Image budget acceptance (MULTIMODAL.md §4/D8) =====
+
+        /// Stub tool returning `images` inline pixel.png images.
+        struct ImageTool {
+            images: usize,
+        }
+
+        #[async_trait]
+        impl AgentTool for ImageTool {
+            fn name(&self) -> &str {
+                "img_tool"
+            }
+            fn category(&self) -> astra_tools::manifest::ToolCategory {
+                astra_tools::manifest::ToolCategory::Shell
+            }
+            fn risk(&self) -> astra_tools::manifest::ToolRisk {
+                astra_tools::manifest::ToolRisk::Low
+            }
+            fn description(&self) -> &str {
+                "test tool returning inline images"
+            }
+            fn parameters_schema(&self) -> serde_json::Value {
+                serde_json::json!({ "type": "object" })
+            }
+            async fn call(
+                &self,
+                _args: serde_json::Value,
+                _ctx: &ToolContext,
+            ) -> Result<ToolOutput> {
+                let pixel = astra_model::ImageContent::from_png(
+                    include_bytes!("../../../tests/fixtures/pixel.png"),
+                    1,
+                    1,
+                )
+                .unwrap();
+                Ok(ToolOutput {
+                    content: "images ready".into(),
+                    artifacts: vec![],
+                    images: vec![pixel; self.images],
+                })
+            }
+        }
+
+        /// MockBackend with vision declared (image tests need it).
+        struct VisionBackend(MockBackend);
+
+        #[async_trait]
+        impl ModelBackend for VisionBackend {
+            fn capabilities(&self) -> astra_model::ModelCapability {
+                astra_model::ModelCapability {
+                    tool_call: true,
+                    vision: true,
+                    ..Default::default()
+                }
+            }
+            async fn stream_completion(&self, req: ModelRequest) -> Result<DeltaStream> {
+                self.0.stream_completion(req).await
+            }
+        }
+
+        fn user_images_msg(text: &str, images: usize) -> ChatMessage {
+            let pixel = astra_model::ImageContent::from_png(
+                include_bytes!("../../../tests/fixtures/pixel.png"),
+                1,
+                1,
+            )
+            .unwrap();
+            ChatMessage {
+                role: Role::User,
+                content: std::iter::once(MessageContent::text(text))
+                    .chain((0..images).map(|_| MessageContent::Image {
+                        image: pixel.clone(),
+                    }))
+                    .collect(),
+            }
+        }
+
+        fn tool_image_count(messages: &[ChatMessage]) -> usize {
+            messages
+                .iter()
+                .map(|m| {
+                    m.content
+                        .iter()
+                        .filter(|p| matches!(p, MessageContent::ToolImage { .. }))
+                        .count()
+                })
+                .sum()
+        }
+
+        fn image_policy() -> ToolPolicy {
+            let mut policy = ToolPolicy::default();
+            policy.allowed_readonly.push("img_tool".into());
+            policy
+        }
+
+        #[tokio::test]
+        async fn overbudget_tool_images_never_fail_the_tool_and_stay_reported() {
+            // User already carries 4 images (whole budget): the tool's images
+            // are not attached, the tool result stays successful, and the text
+            // reports the rejection explicitly. Artifacts are unaffected.
+            let backend = Arc::new(VisionBackend(MockBackend::new(vec![
+                vec![tool_call_delta("t1", "img_tool")],
+                text_turn("收到"),
+            ])));
+            let (result, events) = run_execute(
+                backend,
+                R::new().register(ImageTool { images: 4 }),
+                text_config("s1", "", image_policy()),
+                None,
+                allow_bridge(),
+                vec![user_images_msg("看看这些", 4)],
+            )
+            .await;
+
+            let messages =
+                result.expect("run must succeed: over-budget inline must not fail the tool");
+            let tool_message = &messages[2];
+            let attached = tool_message
+                .content
+                .iter()
+                .filter(|p| matches!(p, MessageContent::ToolImage { .. }))
+                .count();
+            assert_eq!(attached, 0, "nothing fits the budget; nothing attached");
+            let notice = tool_message
+                .content
+                .iter()
+                .find_map(|p| match p {
+                    MessageContent::ToolResult { content, .. } => Some(content.clone()),
+                    _ => None,
+                })
+                .expect("tool result present");
+            assert!(
+                notice.contains("not attached to this reply"),
+                "explicit rejection notice: {notice}"
+            );
+            assert!(notice.contains("user-provided images keep priority"));
+            // The turn completes normally with a final answer.
+            assert!(events.iter().any(|e| matches!(
+                &e.event,
+                RunEvent::ToolCallCompleted { tool_name, .. } if tool_name == "img_tool"
+            )));
+            assert!(!events
+                .iter()
+                .any(|e| matches!(&e.event, RunEvent::ToolCallFailed { .. })));
+        }
+
+        #[tokio::test]
+        async fn fresh_on_demand_images_enter_context_despite_full_history_budget() {
+            // Turn 1 attaches 4 images. Turn 2's on-demand tool call returns 4
+            // more: history keeps every persisted ToolImage (R7), while each
+            // request view stays within budget — the oldest history images
+            // yield in the view only (select_image_view), never in storage.
+            let backend = Arc::new(VisionBackend(MockBackend::new(vec![
+                vec![tool_call_delta("t1", "img_tool")],
+                vec![tool_call_delta("t2", "img_tool")],
+                text_turn("按需加载完成"),
+            ])));
+            let (result, events) = run_execute(
+                backend,
+                R::new().register(ImageTool { images: 4 }),
+                text_config("s1", "", image_policy()),
+                None,
+                allow_bridge(),
+                vec![user_msg("生成")],
+            )
+            .await;
+
+            let messages = result.expect("run succeeds");
+            assert_eq!(
+                tool_image_count(&messages),
+                8,
+                "history keeps every persisted ToolImage (4 + 4 on demand)"
+            );
+            assert!(events
+                .iter()
+                .all(|e| !matches!(&e.event, RunEvent::ToolCallFailed { .. })));
+        }
+
+        #[tokio::test]
+        async fn tool_images_within_budget_are_attached_and_persisted() {
+            // Happy path: 2 images fit → both attached to the tool result
+            // message and persisted as first-class chat content.
+            let backend = Arc::new(VisionBackend(MockBackend::new(vec![
+                vec![tool_call_delta("t1", "img_tool")],
+                text_turn("完成"),
+            ])));
+            let (result, events) = run_execute(
+                backend,
+                R::new().register(ImageTool { images: 2 }),
+                text_config("s1", "", image_policy()),
+                None,
+                allow_bridge(),
+                vec![user_msg("生成两张")],
+            )
+            .await;
+
+            let messages = result.expect("run succeeds");
+            let attached = messages[2]
+                .content
+                .iter()
+                .filter(|p| matches!(p, MessageContent::ToolImage { .. }))
+                .count();
+            assert_eq!(attached, 2, "both images attached");
+            assert!(events.iter().any(|e| matches!(
+                &e.event,
+                RunEvent::ToolCallCompleted { tool_name, .. } if tool_name == "img_tool"
+            )));
         }
 
         #[tokio::test]

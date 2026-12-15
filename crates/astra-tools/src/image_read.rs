@@ -82,7 +82,10 @@ pub(crate) async fn read_image(path: &Path, has_line_range: bool) -> Result<Opti
     .map_err(|_| error("image worker failed"))?
 }
 
-fn normalize(bytes: &[u8], format: ImageFormat) -> Result<ImageContent> {
+/// Normalize arbitrary image bytes into a bounded inline PNG (`ImageContent`).
+/// Shared by `read_file` and the `task_result` generation-inline path; both
+/// must report normalization failures explicitly instead of dropping bytes.
+pub(crate) fn normalize(bytes: &[u8], format: ImageFormat) -> Result<ImageContent> {
     let (width, height) = ImageReader::with_format(Cursor::new(bytes), format)
         .into_dimensions()
         .map_err(error)?;

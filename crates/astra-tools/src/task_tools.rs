@@ -17,6 +17,9 @@ use crate::tool::{AgentTool, ToolContext, ToolOutput, ToolRegistry};
 use astra_error::{Error, Result};
 use astra_events::{Artifact, ArtifactKind};
 use astra_generation::media::GenerationOutput;
+use astra_generation::AssetSource;
+use astra_model::image::MAX_IMAGES_PER_REQUEST;
+use astra_model::ImageContent;
 use astra_task::manager::TaskManager;
 use astra_task::task::{TaskId, TaskStatus};
 use serde_json::{json, Value};
@@ -148,6 +151,9 @@ impl AgentTool for TaskStatusTool {
 
 struct TaskResultTool {
     manager: Arc<TaskManager>,
+    /// Read-side access to persisted generation assets; `None` keeps results
+    /// artifact-only (SDK usage without a storage backend).
+    assets: Option<Arc<dyn AssetSource>>,
 }
 
 #[async_trait::async_trait]
@@ -206,6 +212,8 @@ impl AgentTool for TaskResultTool {
         // media becomes an artifact; needs_download entries stay text-only
         // because the host cannot yet resolve them by asset id.
         let mut artifacts = Vec::new();
+        // Stored image outputs (provider order), eligible for inlining below.
+        let mut stored_images: Vec<String> = Vec::new();
         if !result.artifacts.is_empty() {
             text.push_str("\nmedia outputs:");
             for artifact in &result.artifacts {
@@ -243,15 +251,60 @@ impl AgentTool for TaskResultTool {
                                         "byte_size": media.byte_size,
                                     })),
                             );
+                            if media.kind == astra_generation::media::MediaKind::Image {
+                                stored_images.push(media.asset_id.clone());
+                            }
                         }
                     }
+                }
+            }
+        }
+        // Best-effort inline of stored image outputs (MULTIMODAL.md §4): they
+        // become first-class chat content (`MessageContent::ToolImage`) and
+        // reach the model next turn. Every failure is reported in the text —
+        // never a silent drop — and cannot invalidate the successful result;
+        // the artifacts above always stay.
+        let mut images: Vec<ImageContent> = Vec::new();
+        if !stored_images.is_empty() {
+            match &self.assets {
+                Some(assets) => {
+                    let budget = stored_images.len().min(MAX_IMAGES_PER_REQUEST);
+                    let mut inlined = 0usize;
+                    for asset_id in stored_images.iter().take(budget) {
+                        match load_normalized_image(assets.as_ref(), asset_id).await {
+                            Ok(image) => {
+                                images.push(image);
+                                inlined += 1;
+                            }
+                            Err(reason) => text.push_str(&format!(
+                                "\n- image '{asset_id}' was not inlined: {reason}"
+                            )),
+                        }
+                    }
+                    if inlined > 0 {
+                        text.push_str(&format!("\n{inlined} image(s) inlined into this reply"));
+                    }
+                    let artifact_only = stored_images.len() - budget;
+                    if artifact_only > 0 {
+                        text.push_str(&format!(
+                            "\n{artifact_only} more image(s) stay artifact-only \
+                             (inline budget is {MAX_IMAGES_PER_REQUEST} per reply); \
+                             load a specific image with read_file if needed"
+                        ));
+                    }
+                }
+                None => {
+                    text.push_str(&format!(
+                        "\n{} image(s) stay artifact-only (no asset source configured)",
+                        stored_images.len()
+                    ));
                 }
             }
         }
         Ok(ToolOutput {
             content: text,
             artifacts,
-            images: Vec::new(),
+            images,
         })
     }
 }
@@ -304,14 +357,54 @@ impl AgentTool for TaskCancelTool {
     }
 }
 
+/// Load one persisted asset and normalize it into a bounded inline PNG.
+/// Errors are returned bare (no tool-name prefix) so the task_result text can
+/// quote them directly; the caller reports them explicitly (D7).
+async fn load_normalized_image(
+    assets: &dyn AssetSource,
+    asset_id: &str,
+) -> std::result::Result<ImageContent, String> {
+    // Mirrors image_read's private source-byte ceiling.
+    const MAX_SOURCE_BYTES: u64 = 20 * 1024 * 1024;
+    let bytes = assets.load(asset_id).await?;
+    if bytes.len() as u64 > MAX_SOURCE_BYTES {
+        return Err("image source byte budget exceeded".into());
+    }
+    let format = image::guess_format(&bytes)
+        .map_err(|_| "invalid or unsupported image format".to_string())?;
+    if !matches!(
+        format,
+        image::ImageFormat::Png | image::ImageFormat::Jpeg | image::ImageFormat::WebP
+    ) {
+        return Err("unsupported image format; supported: PNG, JPEG, WebP".into());
+    }
+    match crate::image_read::normalize(&bytes, format) {
+        Ok(image) => Ok(image),
+        Err(Error::Tool { message, .. }) => Err(message),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 /// Register the three task tools onto `reg` (host supplies the shared
 /// [`TaskManager`]; registration order does not matter, first wins).
 pub fn register(reg: ToolRegistry, manager: Arc<TaskManager>) -> ToolRegistry {
+    register_with_assets(reg, manager, None)
+}
+
+/// Same as [`register`], with an optional asset source that lets stored
+/// generation outputs be inlined into the tool result as chat images
+/// (MULTIMODAL.md §4). `None` keeps results artifact-only.
+pub fn register_with_assets(
+    reg: ToolRegistry,
+    manager: Arc<TaskManager>,
+    assets: Option<Arc<dyn AssetSource>>,
+) -> ToolRegistry {
     reg.register(TaskStatusTool {
         manager: Arc::clone(&manager),
     })
     .register(TaskResultTool {
         manager: Arc::clone(&manager),
+        assets,
     })
     .register(TaskCancelTool { manager })
 }
@@ -396,6 +489,7 @@ mod tests {
 
         let tool = TaskResultTool {
             manager: Arc::clone(&mgr),
+            assets: None,
         };
         // Immediately: non-terminal → tool error mentioning polling.
         let err = tool
@@ -438,7 +532,10 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let tool = TaskResultTool { manager: mgr };
+        let tool = TaskResultTool {
+            manager: mgr,
+            assets: None,
+        };
         let out = tool
             .call(json!({ "task_id": view.id.0 }), &ctx())
             .await
@@ -481,7 +578,10 @@ mod tests {
     #[tokio::test]
     async fn missing_or_empty_task_id_is_tool_error() {
         let mgr = manager().await;
-        let tool = TaskResultTool { manager: mgr };
+        let tool = TaskResultTool {
+            manager: mgr,
+            assets: None,
+        };
         let err = tool.call(json!({}), &ctx()).await.expect_err("missing");
         assert!(err.to_string().contains("missing task_id"));
         let err = tool
@@ -599,7 +699,10 @@ mod tests {
         }
         assert_eq!(mgr.status(&view.id).await.unwrap(), TaskStatus::Completed);
 
-        let tool = TaskResultTool { manager: mgr };
+        let tool = TaskResultTool {
+            manager: mgr,
+            assets: None,
+        };
         let out = tool
             .call(json!({ "task_id": view.id.0 }), &ctx())
             .await
@@ -611,5 +714,234 @@ mod tests {
         assert!(artifact.location.starts_with("asset:stored-"));
         assert_eq!(artifact.metadata["mime_type"], "image/png");
         assert!(artifact.metadata["byte_size"].is_u64());
+        assert!(out.images.is_empty());
+        assert!(out.content.contains("1 image(s) stay artifact-only"));
+    }
+
+    /// In-memory [`AssetSource`]: asset id → raw image bytes.
+    struct MapSource(std::collections::HashMap<String, Vec<u8>>);
+
+    #[async_trait::async_trait]
+    impl astra_generation::AssetSource for MapSource {
+        async fn load(&self, asset_id: &str) -> std::result::Result<Vec<u8>, String> {
+            self.0
+                .get(asset_id)
+                .cloned()
+                .ok_or_else(|| format!("unknown asset: {asset_id}"))
+        }
+    }
+
+    fn png_bytes(width: u32, height: u32) -> Vec<u8> {
+        let image = image::DynamicImage::new_rgb8(width, height);
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .expect("encode png");
+        bytes.into_inner()
+    }
+
+    /// Starts a generation task on the mock provider and drives it to
+    /// Completed with `count` temporary image outputs (persisted as
+    /// `stored-mock-job-1-asset-{i}` by InlineStore).
+    async fn completed_generation_task(
+        count: usize,
+    ) -> (
+        Arc<TaskManager>,
+        astra_task::manager::TaskView,
+        Arc<astra_generation::mock::MockProvider>,
+    ) {
+        use astra_generation::mock::MockProvider;
+        use astra_generation::provider::GenerationProvider;
+        use astra_model::capability::OperationConstraints;
+        use astra_task::manager::StartRequest;
+        use astra_task::{GenerationTaskBackend, TaskSource};
+
+        let constraints = OperationConstraints {
+            max_output_images: Some(20),
+            ..Default::default()
+        };
+        let provider = Arc::new(MockProvider::new("mock-image", constraints));
+        let backend = Arc::new(GenerationTaskBackend::new(
+            Arc::clone(&provider) as Arc<dyn GenerationProvider>,
+            Arc::new(InlineStore),
+        ));
+        let mgr = Arc::new(
+            TaskManager::new(16, None)
+                .with_backend(Arc::clone(&backend) as Arc<dyn astra_task::TaskBackend>),
+        );
+
+        let request = astra_generation::request::GenerationRequest {
+            model_id: "mock-image".into(),
+            operation: astra_model::capability::OperationKind::ImageGeneration,
+            prompt: "a green field".into(),
+            inputs: vec![],
+            parameters: astra_generation::request::RequestParameters::Image {
+                image: astra_generation::request::ImageParameters {
+                    count: count as u32,
+                    aspect_ratio: None,
+                    resolution: None,
+                },
+            },
+            provider_params: Default::default(),
+        };
+        backend
+            .register_request(astra_generation::error::SubmittedRequestRecord::new(
+                request, "cr-1",
+            ))
+            .await;
+        let view = mgr
+            .start(StartRequest {
+                run_id: "run_1".into(),
+                source: TaskSource::Generation {
+                    session_id: "sess-1".into(),
+                    model_id: "mock-image".into(),
+                    operation: "image_generation".into(),
+                    request_ref: "cr-1".into(),
+                },
+            })
+            .await
+            .expect("start");
+        let outputs = (0..count)
+            .map(|i| astra_generation::media::GenerationOutput::Media {
+                media: astra_generation::media::MediaRef::temporary_image(
+                    format!("mock-job-1-asset-{i}"),
+                    format!("https://mock.invalid/mock-job-1/{i}?signature=secret"),
+                    "image/png",
+                    2048,
+                    Some(1024),
+                    Some(1024),
+                ),
+            })
+            .collect();
+        provider.complete_task("mock-job-1", outputs);
+        for _ in 0..200 {
+            if mgr.refresh(&view.id).await.unwrap().is_terminal() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(mgr.status(&view.id).await.unwrap(), TaskStatus::Completed);
+        (mgr, view, provider)
+    }
+
+    fn stored_asset_ids(count: usize) -> Vec<String> {
+        (0..count)
+            .map(|i| format!("stored-mock-job-1-asset-{i}"))
+            .collect()
+    }
+
+    /// Stored image outputs become inline chat images when an asset source
+    /// is wired; artifacts stay untouched (MULTIMODAL.md §4 rule 3).
+    #[tokio::test]
+    async fn task_result_inlines_stored_images_when_asset_source_is_wired() {
+        let (mgr, view, _provider) = completed_generation_task(1).await;
+        let source = Arc::new(MapSource(
+            [("stored-mock-job-1-asset-0".to_string(), png_bytes(6, 4))]
+                .into_iter()
+                .collect(),
+        ));
+        let tool = TaskResultTool {
+            manager: mgr,
+            assets: Some(source),
+        };
+        let out = tool
+            .call(json!({ "task_id": view.id.0 }), &ctx())
+            .await
+            .expect("result");
+        assert_eq!(out.images.len(), 1, "text: {}", out.content);
+        assert_eq!((out.images[0].width(), out.images[0].height()), (6, 4));
+        out.images[0].validate().expect("valid inline png");
+        assert!(out.content.contains("1 image(s) inlined into this reply"));
+        assert_eq!(out.artifacts.len(), 1, "artifacts must stay");
+        assert!(out.artifacts[0].location.starts_with("asset:stored-"));
+    }
+
+    /// Inline budget: at most MAX_IMAGES_PER_REQUEST images are inlined; the
+    /// rest stay artifact-only and the text says so — nothing is dropped.
+    #[tokio::test]
+    async fn task_result_inlines_at_most_four_of_many_images() {
+        let (mgr, view, _provider) = completed_generation_task(10).await;
+        let map: std::collections::HashMap<String, Vec<u8>> = stored_asset_ids(10)
+            .into_iter()
+            .map(|id| (id, png_bytes(4, 4)))
+            .collect();
+        let tool = TaskResultTool {
+            manager: mgr,
+            assets: Some(Arc::new(MapSource(map))),
+        };
+        let out = tool
+            .call(json!({ "task_id": view.id.0 }), &ctx())
+            .await
+            .expect("result");
+        assert_eq!(out.images.len(), 4);
+        assert_eq!(out.artifacts.len(), 10, "every artifact stays");
+        assert!(out.content.contains("4 image(s) inlined into this reply"));
+        assert!(out.content.contains("6 more image(s) stay artifact-only"));
+    }
+
+    /// Without an asset source nothing is inlined; the result stays a
+    /// successful artifact-only reply (existing SDK usage keeps working).
+    #[tokio::test]
+    async fn task_result_without_asset_source_stays_artifact_only() {
+        let (mgr, view, _provider) = completed_generation_task(1).await;
+        let tool = TaskResultTool {
+            manager: mgr,
+            assets: None,
+        };
+        let out = tool
+            .call(json!({ "task_id": view.id.0 }), &ctx())
+            .await
+            .expect("result");
+        assert!(out.images.is_empty());
+        assert_eq!(out.artifacts.len(), 1);
+        assert!(out
+            .content
+            .contains("1 image(s) stay artifact-only (no asset source configured)"));
+    }
+
+    /// An unreadable asset is reported explicitly in the text; the task
+    /// result stays successful and the artifact remains (D8 best-effort).
+    #[tokio::test]
+    async fn task_result_reports_inline_load_failures_explicitly() {
+        let (mgr, view, _provider) = completed_generation_task(1).await;
+        let tool = TaskResultTool {
+            manager: mgr,
+            assets: Some(Arc::new(MapSource(
+                std::collections::HashMap::new(), // nothing loadable
+            ))),
+        };
+        let out = tool
+            .call(json!({ "task_id": view.id.0 }), &ctx())
+            .await
+            .expect("result stays successful");
+        assert!(out.images.is_empty());
+        assert!(out
+            .content
+            .contains("image 'stored-mock-job-1-asset-0' was not inlined"));
+        assert_eq!(out.artifacts.len(), 1, "artifact must survive the failure");
+    }
+
+    /// A normalization failure (over-budget pixels) is reported explicitly
+    /// and keeps the artifact; the result stays successful.
+    #[tokio::test]
+    async fn task_result_reports_inline_normalization_failures_explicitly() {
+        let (mgr, view, _provider) = completed_generation_task(1).await;
+        let oversized = png_bytes(16_385, 1); // one pixel over the source edge budget
+        let tool = TaskResultTool {
+            manager: mgr,
+            assets: Some(Arc::new(MapSource(
+                [("stored-mock-job-1-asset-0".to_string(), oversized)]
+                    .into_iter()
+                    .collect(),
+            ))),
+        };
+        let out = tool
+            .call(json!({ "task_id": view.id.0 }), &ctx())
+            .await
+            .expect("result stays successful");
+        assert!(out.images.is_empty());
+        assert!(out.content.contains("was not inlined"));
+        assert!(out.content.contains("pixel budget"));
+        assert_eq!(out.artifacts.len(), 1);
     }
 }

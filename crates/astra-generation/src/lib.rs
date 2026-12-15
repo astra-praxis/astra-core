@@ -30,7 +30,7 @@ pub mod provider;
 pub mod request;
 
 pub use error::{GenerationError, SubmissionUnknown, ValidationError};
-pub use media::{GenerationOutput, MediaKind, MediaLocation, MediaRef, OutputKind};
+pub use media::{AssetSource, GenerationOutput, MediaKind, MediaLocation, MediaRef, OutputKind};
 pub use openai_images::{ImageSink, OpenAIImageModel, OpenAIImagesConfig, OpenAIImagesProvider};
 pub use provider::{
     CancelOutcome, GenerationProvider, ProviderObservation, ProviderTaskHandle, SubmitOutcome,

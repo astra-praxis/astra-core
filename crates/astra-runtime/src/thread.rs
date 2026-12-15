@@ -601,6 +601,10 @@ impl Thread {
                     .unwrap_or_else(|poisoned| poisoned.into_inner()),
             );
             view.push(message.clone());
+            // Budget-selected view: old tool images yield in the *view* (never
+            // in history) so a new user message is not rejected by stale
+            // inline images; genuine user-upload overflow still fails loudly.
+            let view = crate::run::select_image_view(&view);
             astra_model::image::validate_images(&view, self.backend.capabilities().vision)?;
         }
         // Skill matching uses text only; encoded image data must never enter it.
