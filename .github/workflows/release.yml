@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run: package & verify each crate without uploading"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -54,8 +60,22 @@ jobs:
           name: ${{ matrix.archive }}
           path: ${{ matrix.archive }}
 
+  crates-io:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Publish crates to crates.io (dependency order)
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_TOKEN }}
+          DRY_RUN: ${{ inputs.dry_run == true && '1' || '0' }}
+        run: python3 .github/workflows/publish_crates.py
+
   release:
-    needs: build
+    # GitHub Release 只在 crates.io 发布也成功后创建，避免二进制包
+    # 已发布而 crate 未发布的静默半发布状态
+    needs: [build, crates-io]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
