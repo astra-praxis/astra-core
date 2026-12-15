@@ -92,6 +92,9 @@ pub fn pack() -> TextPack {
         ),
         fs_source_missing: String::from("源路径不存在: {path}"),
         fs_target_exists: String::from("目标路径已存在，不会覆盖: {path}"),
+        fs_path_control_char: String::from(
+            "路径参数 {key} 含控制字符（{char}）：JSON 参数里的反斜杠很可能被损坏成了转义序列。请改用 / 分隔的路径重试（Windows 下同样用 /）",
+        ),
         fs_copied: String::from("已复制 {from} → {to}"),
         fs_moved: String::from("已移动 {from} → {to}"),
         fs_created: String::from("已创建目录 {path}"),

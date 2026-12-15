@@ -131,6 +131,8 @@ pub struct TextPack {
     pub fs_source_missing: String,
     /// copy_path / move_path: target already exists ({path})
     pub fs_target_exists: String,
+    /// fs tools: path argument contains a control character ({key} / {char})
+    pub fs_path_control_char: String,
     /// copy_path success summary ({from} / {to})
     pub fs_copied: String,
     /// move_path success summary ({from} / {to})
@@ -386,6 +388,13 @@ impl TextPack {
         Self::fill(&self.fs_target_exists, &[("path", path.to_string())])
     }
 
+    pub fn fs_path_control_char(&self, key: &str, char: &str) -> String {
+        Self::fill(
+            &self.fs_path_control_char,
+            &[("key", key.to_string()), ("char", char.to_string())],
+        )
+    }
+
     pub fn fs_copied(&self, from: &str, to: &str) -> String {
         Self::fill(
             &self.fs_copied,
@@ -590,6 +599,12 @@ mod tests {
             pack.fs_target_exists("y.md"),
             "目标路径已存在，不会覆盖: y.md"
         );
+        assert!(pack
+            .fs_path_control_char("from", "'\\t' U+0009")
+            .contains("控制字符"));
+        assert!(pack
+            .fs_path_control_char("from", "'\\t' U+0009")
+            .contains("U+0009"));
         assert_eq!(pack.fs_copied("a", "b"), "已复制 a → b");
         assert_eq!(pack.fs_moved("a", "b"), "已移动 a → b");
         assert_eq!(pack.fs_created("sub"), "已创建目录 sub");

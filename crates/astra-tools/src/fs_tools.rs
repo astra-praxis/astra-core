@@ -111,6 +111,7 @@ fn check_cancel(token: &tokio_util::sync::CancellationToken, tool: &str, msg: &s
 /// 模型回传时易错，且与 collect_files 的 `/` 风格混用会产生
 /// `docs\nested/spec.md` 这种混合分隔符。仅 Windows 生效——unix 文件名
 /// 可能合法含 `\`，不可替换；Windows 文件名禁止含 `\`，替换无损。
+/// Input-side arguments get the mirrored treatment in `path_input::path_arg`.
 #[cfg(windows)]
 fn posix_rel(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
@@ -402,7 +403,7 @@ impl AgentTool for SearchFiles {
                 "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 200 },
                 "pattern": { "type": "string", "description": "Regular expression" },
                 "case_sensitive": { "type": "boolean", "default": true },
-                "path": { "type": "string", "description": "Subdirectory to limit the search to, default \".\" (project root)" },
+                "path": { "type": "string", "description": "Subdirectory to limit the search to, default \".\" (project root); always use '/' separators (a raw backslash corrupts the JSON argument)" },
                 "include": { "type": "string", "description": "Optional: file name glob filter, e.g. \"*.md\"" }
             },
             "required": ["pattern"]
@@ -442,7 +443,8 @@ impl AgentTool for SearchFiles {
         };
         // The target directory is the file base; list the first few entries.
         // `ensure_within_root` already returns the root-joined path.
-        let base = ensure_within_root(&self.root, &PathBuf::from(sub))?;
+        let sub = crate::path_input::path_arg("search_files", "path", sub, &self.texts)?;
+        let base = ensure_within_root(&self.root, &sub)?;
         // path may point to a single file (a common model usage): search only
         // that file
         let single_file = base.is_file();
@@ -546,7 +548,7 @@ impl AgentTool for FindPath {
                 "offset": { "type": "integer", "minimum": 0, "maximum": MAX_OFFSET, "default": 0 },
                 "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 200 },
                 "pattern": { "type": "string", "description": "Glob pattern matched against relative paths; ** crosses directories, * does not cross /" },
-                "path": { "type": "string", "description": "Subdirectory to limit the search to, default \".\" (project root)" }
+                "path": { "type": "string", "description": "Subdirectory to limit the search to, default \".\" (project root); always use '/' separators (a raw backslash corrupts the JSON argument)" }
             },
             "required": ["pattern"]
         })
@@ -559,7 +561,8 @@ impl AgentTool for FindPath {
         let sub = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
         let glob = glob::Pattern::new(pattern)
             .map_err(|e| tool_error("find_path", self.texts.fs_invalid_glob(&e.to_string())))?;
-        let base = ensure_within_root(&self.root, &PathBuf::from(sub))?;
+        let sub = crate::path_input::path_arg("find_path", "path", sub, &self.texts)?;
+        let base = ensure_within_root(&self.root, &sub)?;
         // Paths output to the model must be relative to the project root (so
         // they can be fed straight into read_file); no prefix when base == root.
         // Glob matching still uses base-relative paths, so the "* does not
@@ -677,7 +680,7 @@ impl AgentTool for EditFile {
         json!({
             "type": "object",
             "properties": {
-                "path": { "type": "string", "description": "Path relative to the project root" },
+                "path": { "type": "string", "description": "Path relative to the project root; always use '/' separators (a raw backslash corrupts the JSON argument)" },
                 "old_text": { "type": "string", "description": "The original text to replace (must match the file content character-for-character)" },
                 "new_text": { "type": "string", "description": "The replacement text" },
                 "replace_all": { "type": "boolean", "description": "Replace all matches, default false (errors when multiple matches exist and this is not set)" }
@@ -707,7 +710,8 @@ impl AgentTool for EditFile {
             return Err(tool_error("edit_file", self.texts.fs_old_text_empty()));
         }
 
-        let full = ensure_within_root(&self.root, &PathBuf::from(path))?;
+        let target_input = crate::path_input::path_arg("edit_file", "path", path, &self.texts)?;
+        let full = ensure_within_root(&self.root, &target_input)?;
         // `full` is already root-joined; do not join onto self.root again.
         let target = full;
         // Lock/baseline key is the filesystem identity so the same file reached
@@ -916,7 +920,7 @@ impl AgentTool for UndoEdit {
         json!({
             "type": "object",
             "properties": {
-                "path": { "type": "string", "description": "Path relative to the project root (must have been edited via edit_file in this session)" }
+                "path": { "type": "string", "description": "Path relative to the project root (must have been edited via edit_file in this session); always use '/' separators (a raw backslash corrupts the JSON argument)" }
             },
             "required": ["path"]
         })
@@ -1037,8 +1041,8 @@ impl AgentTool for CopyPath {
         json!({
             "type": "object",
             "properties": {
-                "from": { "type": "string", "description": "Source path (relative to the project root)" },
-                "to": { "type": "string", "description": "Target path (relative to the project root; must not already exist)" }
+                "from": { "type": "string", "description": "Source path (relative to the project root; always use '/' separators — a raw backslash corrupts the JSON argument)" },
+                "to": { "type": "string", "description": "Target path (relative to the project root; must not already exist; always use '/' separators)" }
             },
             "required": ["from", "to"]
         })
@@ -1122,10 +1126,14 @@ impl AgentTool for CopyPath {
 }
 
 fn arg_path(args: &Value, tool: &str, key: &str, texts: &SharedTextPack) -> Result<PathBuf> {
-    args.get(key)
+    let raw = args
+        .get(key)
         .and_then(|v| v.as_str())
-        .map(PathBuf::from)
-        .ok_or_else(|| tool_error(tool, texts.fs_missing_arg(key)))
+        .ok_or_else(|| tool_error(tool, texts.fs_missing_arg(key)))?;
+    // Control-character rejection + Windows separator unification (see
+    // `path_input`): the first line of defense against backslash paths
+    // corrupted by JSON escaping.
+    crate::path_input::path_arg(tool, key, raw, texts)
 }
 
 /// Read a file for baseline/change tracking only when it fits the text
@@ -1201,8 +1209,8 @@ impl AgentTool for MovePath {
         json!({
             "type": "object",
             "properties": {
-                "from": { "type": "string", "description": "Source path (relative to the project root)" },
-                "to": { "type": "string", "description": "Target path (relative to the project root; must not already exist)" }
+                "from": { "type": "string", "description": "Source path (relative to the project root; always use '/' separators — a raw backslash corrupts the JSON argument)" },
+                "to": { "type": "string", "description": "Target path (relative to the project root; must not already exist; always use '/' separators)" }
             },
             "required": ["from", "to"]
         })
@@ -1360,7 +1368,7 @@ impl AgentTool for CreateDirectory {
         json!({
             "type": "object",
             "properties": {
-                "path": { "type": "string", "description": "Directory path relative to the project root" }
+                "path": { "type": "string", "description": "Directory path relative to the project root; always use '/' separators (a raw backslash corrupts the JSON argument)" }
             },
             "required": ["path"]
         })
@@ -2110,6 +2118,141 @@ mod tests {
             .unwrap_err();
         match err {
             Error::Tool { message, .. } => assert!(message.contains("already exists")),
+            other => panic!("expected a tool error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn move_path_rejects_control_character_path() {
+        let root = tmp_root("move-ctrl");
+        let tool = MovePath {
+            root: root.clone(),
+            cache: test_cache(),
+            texts: test_texts(),
+        };
+        // What the model's JSON parser leaves after an unescaped `src\test.ts`.
+        let err = tool
+            .call(json!({"from": "src\u{0009}est.ts", "to": "dst.ts"}), &ctx())
+            .await
+            .unwrap_err();
+        match err {
+            Error::Tool { message, .. } => {
+                assert!(message.contains("control character"), "got: {message}");
+                assert!(!message.contains("does not exist"), "got: {message}");
+            }
+            other => panic!("expected a tool error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn move_path_handles_unicode_and_space_names() {
+        let root = tmp_root("move-uni");
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/报告 final.md"), "内容").unwrap();
+
+        let tool = MovePath {
+            root: root.clone(),
+            cache: test_cache(),
+            texts: test_texts(),
+        };
+        tool.call(
+            json!({"from": "docs/报告 final.md", "to": "docs/归档 final.md"}),
+            &ctx(),
+        )
+        .await
+        .unwrap();
+        assert!(!root.join("docs/报告 final.md").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("docs/归档 final.md")).unwrap(),
+            "内容"
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn move_path_accepts_backslash_relative_paths() {
+        // Correctly escaped backslash paths are legal Windows spellings and
+        // must keep working (path_arg unifies the separators, losslessly).
+        let root = tmp_root("move-win");
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/old.md"), "x").unwrap();
+
+        let tool = MovePath {
+            root: root.clone(),
+            cache: test_cache(),
+            texts: test_texts(),
+        };
+        tool.call(
+            json!({"from": "docs\\old.md", "to": "docs\\new.md"}),
+            &ctx(),
+        )
+        .await
+        .unwrap();
+        assert!(!root.join("docs/old.md").exists());
+        assert!(root.join("docs/new.md").exists());
+    }
+
+    #[tokio::test]
+    async fn copy_path_rejects_control_character_path() {
+        let root = tmp_root("copy-ctrl");
+        std::fs::write(root.join("a.txt"), "x").unwrap();
+        let tool = CopyPath {
+            root: root.clone(),
+            cache: test_cache(),
+            texts: test_texts(),
+        };
+        // What the model's JSON parser leaves after an unescaped `b\notes.txt`.
+        let err = tool
+            .call(json!({"from": "a.txt", "to": "b\u{000A}otes.txt"}), &ctx())
+            .await
+            .unwrap_err();
+        match err {
+            Error::Tool { message, .. } => {
+                assert!(message.contains("control character"), "got: {message}");
+            }
+            other => panic!("expected a tool error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn create_directory_rejects_control_character_path() {
+        let root = tmp_root("mkdir-ctrl");
+        let tool = CreateDirectory {
+            root,
+            texts: test_texts(),
+        };
+        let err = tool
+            .call(json!({"path": "docs\u{0009}ab"}), &ctx())
+            .await
+            .unwrap_err();
+        match err {
+            Error::Tool { message, .. } => {
+                assert!(message.contains("control character"), "got: {message}");
+            }
+            other => panic!("expected a tool error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn edit_file_rejects_control_character_path() {
+        let root = tmp_root("edit-ctrl");
+        let tool = EditFile {
+            root,
+            cache: test_cache(),
+            history: test_history(),
+            texts: test_texts(),
+        };
+        let err = tool
+            .call(
+                json!({"path": "a\u{0009}b.md", "old_text": "a", "new_text": "b"}),
+                &ctx(),
+            )
+            .await
+            .unwrap_err();
+        match err {
+            Error::Tool { message, .. } => {
+                assert!(message.contains("control character"), "got: {message}");
+            }
             other => panic!("expected a tool error, got {other:?}"),
         }
     }

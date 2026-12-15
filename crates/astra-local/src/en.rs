@@ -122,6 +122,9 @@ pub fn pack() -> TextPack {
         ),
         fs_source_missing: String::from("source does not exist: {path}"),
         fs_target_exists: String::from("target already exists, not overwriting: {path}"),
+        fs_path_control_char: String::from(
+            "path argument '{key}' contains a control character ({char}): a backslash in the JSON arguments was most likely corrupted into an escape sequence. Retry with '/' separators (even on Windows)",
+        ),
         fs_copied: String::from("Copied {from} → {to}"),
         fs_moved: String::from("Moved {from} → {to}"),
         fs_created: String::from("Created directory {path}"),

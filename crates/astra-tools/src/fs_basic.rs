@@ -49,7 +49,7 @@ impl AgentTool for ListFiles {
         json!({
             "type": "object",
             "properties": {
-                "path": { "type": "string", "description": "Directory path relative to the project root; \".\" means the root directory" }
+                "path": { "type": "string", "description": "Directory path relative to the project root; \".\" means the root directory; always use '/' separators (a raw backslash corrupts the JSON argument)" }
             },
             "required": ["path"]
         })
@@ -59,7 +59,8 @@ impl AgentTool for ListFiles {
         // `ensure_within_root` already returns the root-joined path; joining
         // it onto `self.root` again double-prefixes relative roots and is
         // wrong for drive/UNC paths.
-        let full = ensure_within_root(&self.root, &PathBuf::from(path))?;
+        let dir = crate::path_input::path_arg("list_files", "path", path, &self.texts)?;
+        let full = ensure_within_root(&self.root, &dir)?;
         let mut entries: Vec<String> = Vec::new();
         let mut truncated = false;
         let mut rd = tokio::fs::read_dir(&full)
@@ -229,7 +230,7 @@ impl AgentTool for ReadFile {
         json!({
             "type": "object",
             "properties": {
-                "path": { "type": "string", "description": "Path relative to the project root" },
+                "path": { "type": "string", "description": "Path relative to the project root; always use '/' separators (a raw backslash corrupts the JSON argument)" },
                 "offset": { "type": "integer", "description": "Starting line number (1-based), default 1" },
                 "limit": { "type": "integer", "description": "Maximum number of lines to read this call, default 2000" },
                 "mode": { "type": "string", "enum": ["text", "outline"], "description": "\"outline\" returns a low-token symbol index (signatures + line ranges) instead of content; offset/limit not accepted in outline mode. Supported: js/jsx/mjs/cjs/ts/tsx/mts/cts/rs/py/pyi/go/java/c/h/cpp/cc/cxx/hpp/hh/hxx/cs/md/markdown" }
@@ -242,7 +243,10 @@ impl AgentTool for ReadFile {
             .get("path")
             .and_then(|v| v.as_str())
             .ok_or_else(|| Error::tool("read_file", self.texts.fs_missing_arg("path")))?;
-        let full = ensure_within_root(&self.root, &PathBuf::from(path))?;
+        let full = ensure_within_root(
+            &self.root,
+            &crate::path_input::path_arg("read_file", "path", path, &self.texts)?,
+        )?;
         // `full` is already root-joined (see list_files).
         let target = full.clone();
         if let Some(image) = crate::image_read::read_image(
@@ -409,7 +413,7 @@ impl AgentTool for WriteFile {
         json!({
             "type": "object",
             "properties": {
-                "path": { "type": "string", "description": "Path relative to the project root" },
+                "path": { "type": "string", "description": "Path relative to the project root; always use '/' separators (a raw backslash corrupts the JSON argument)" },
                 "content": { "type": "string", "description": "Full file content (overwrites the whole file)" }
             },
             "required": ["path", "content"]
@@ -425,7 +429,10 @@ impl AgentTool for WriteFile {
             .and_then(|v| v.as_str())
             .ok_or_else(|| Error::tool("write_file", self.texts.fs_missing_arg("content")))?;
         // `ensure_within_root` already returns the root-joined path.
-        let target = ensure_within_root(&self.root, &PathBuf::from(path))?;
+        let target = ensure_within_root(
+            &self.root,
+            &crate::path_input::path_arg("write_file", "path", path, &self.texts)?,
+        )?;
         // Lock/baseline key is the filesystem identity so the same file reached
         // through different spellings (`..`, symlink dirs, case) shares state.
         let key = identity_key(&target)
@@ -585,6 +592,47 @@ mod tests {
     fn line_numbers_are_aligned() {
         let out = format_with_line_numbers(&["a\n", "b\n"], 9);
         assert_eq!(out, "     9\ta\n    10\tb\n");
+    }
+
+    #[tokio::test]
+    async fn read_file_rejects_control_character_path() {
+        let root = tmp_root("read-ctrl");
+        let tool = ReadFile {
+            root,
+            cache: test_cache(),
+            texts: test_texts(),
+        };
+        // What the model's JSON parser leaves after an unescaped `big\tname.txt`.
+        let err = tool
+            .call(json!({"path": "big\u{0009}ame.txt"}), &ctx())
+            .await
+            .unwrap_err();
+        match err {
+            Error::Tool { message, .. } => {
+                assert!(message.contains("control character"), "got: {message}");
+            }
+            other => panic!("expected a tool error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn write_file_rejects_control_character_path() {
+        let root = tmp_root("write-ctrl");
+        let tool = WriteFile {
+            root,
+            cache: test_cache(),
+            texts: test_texts(),
+        };
+        let err = tool
+            .call(json!({"path": "out\u{000A}ut.md", "content": "x"}), &ctx())
+            .await
+            .unwrap_err();
+        match err {
+            Error::Tool { message, .. } => {
+                assert!(message.contains("control character"), "got: {message}");
+            }
+            other => panic!("expected a tool error, got {other:?}"),
+        }
     }
 
     #[tokio::test]

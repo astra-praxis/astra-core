@@ -19,6 +19,7 @@ pub mod host_tools;
 mod image_read;
 pub mod manifest;
 pub mod net_tools;
+mod path_input;
 pub mod plan_tools;
 pub mod shell_background;
 pub mod shell_tool;
