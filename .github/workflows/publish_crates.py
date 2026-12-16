@@ -19,6 +19,12 @@ import time
 import urllib.request
 
 DRY_RUN = os.environ.get("DRY_RUN") == "1"
+# PUBLISH_NO_VERIFY=1：跳过验证构建（--no-verify）。镜像索引滞后于 crates.io 时，
+# 依赖解析拿不到刚发布的版本会假性失败；发布内容与已过全量测试的 tag 一致时可跳过
+NO_VERIFY = os.environ.get("PUBLISH_NO_VERIFY") == "1"
+# PUBLISH_ALLOW_DIRTY=1：允许工作树含未提交改动时打包（--allow-dirty），
+# 仅限本地发版；CI 工作树始终干净，不会设置此项
+ALLOW_DIRTY = os.environ.get("PUBLISH_ALLOW_DIRTY") == "1"
 UA = "astra-core-release-ci (github.com/astra-praxis/astra-core)"
 ATTEMPTS = 3
 RETRY_WAIT_SECS = 20
@@ -78,9 +84,14 @@ def main():
             if remote == local:
                 print(f"== {name} {local} already on crates.io, skipping")
                 continue
-        cmd = ["cargo", "publish", "-p", name]
+        # --registry crates-io：本机/CI 若配了 source replacement（镜像），publish 必须显式指定 crates.io
+        cmd = ["cargo", "publish", "-p", name, "--registry", "crates-io"]
         if DRY_RUN:
             cmd.append("--dry-run")
+        if NO_VERIFY:
+            cmd.append("--no-verify")
+        if ALLOW_DIRTY:
+            cmd.append("--allow-dirty")
         for attempt in range(1, ATTEMPTS + 1):
             proc = run(cmd)
             out = proc.stdout + proc.stderr
