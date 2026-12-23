@@ -164,6 +164,7 @@ dependencies = [
  "astra-permission",
  "astra-runtime",
  "astra-store-sqlite",
+ "astra-task",
  "astra-tools",
  "async-trait",
  "base64 0.22.1",

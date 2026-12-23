@@ -86,20 +86,34 @@ pub(crate) fn path_is_confined(root: &Path, cmd: &str, windows: bool) -> bool {
         }
         // Strip redirect prefixes (2>/dev/null → /dev/null; >>x → x)
         let mut p = t;
+        let mut had_redirect = false;
         loop {
             let stripped = p
-                .strip_prefix("2>")
+                .strip_prefix("&>>")
+                .or_else(|| p.strip_prefix("&>"))
+                .or_else(|| p.strip_prefix("2>>"))
+                .or_else(|| p.strip_prefix("2>"))
+                .or_else(|| p.strip_prefix("1>>"))
                 .or_else(|| p.strip_prefix("1>"))
                 .or_else(|| p.strip_prefix("*>"))
                 .or_else(|| p.strip_prefix(">>"))
                 .or_else(|| p.strip_prefix('>'))
                 .or_else(|| p.strip_prefix('<'));
             match stripped {
-                Some(rest) if !rest.is_empty() => p = rest,
+                Some(rest) if !rest.is_empty() => {
+                    had_redirect = true;
+                    p = rest;
+                }
                 _ => break,
             }
         }
         if p.is_empty() {
+            continue;
+        }
+        // Standard null-device redirects (`2>/dev/null`, `>/dev/null`, `2>NUL`)
+        // discard output without accessing external files. Only exempt when the
+        // token is actually a redirect target — never for ordinary arguments.
+        if had_redirect && is_null_device(p, windows) {
             continue;
         }
         // Any path segment `..` escapes (checked on both separators: on
@@ -117,6 +131,15 @@ pub(crate) fn path_is_confined(root: &Path, cmd: &str, windows: bool) -> bool {
         }
     }
     true
+}
+
+/// Platform null device (`/dev/null` on Unix; `NUL` on Windows).
+fn is_null_device(target: &str, windows: bool) -> bool {
+    if windows {
+        target.eq_ignore_ascii_case("NUL")
+    } else {
+        target == "/dev/null"
+    }
 }
 
 /// Short cmd-style switch: `/s`, `/b`, `/fi` — not `/dir/file`.
@@ -209,14 +232,64 @@ fn drive_prefix(path: &str) -> Option<String> {
     has_drive_prefix(path).then(|| path[..2].to_owned())
 }
 
+/// Head and tail character budgets when truncating long command output.
+/// Keeping both preserves startup/command headers and the trailing error
+/// summary / stack trace where build & test failures actually appear.
+const SHELL_OUTPUT_HEAD: usize = 2_000;
+const SHELL_OUTPUT_TAIL: usize = SHELL_OUTPUT_CAP - SHELL_OUTPUT_HEAD;
+
 /// Truncate output to the cap (on character boundaries, avoiding cutting
-/// UTF-8 in half).
+/// UTF-8 in half), preserving both the head and the tail.
 pub(crate) fn cap_output(s: String) -> String {
-    if s.chars().count() <= SHELL_OUTPUT_CAP {
+    let total = s.chars().count();
+    if total <= SHELL_OUTPUT_CAP {
         return s;
     }
-    let truncated: String = s.chars().take(SHELL_OUTPUT_CAP).collect();
-    format!("{truncated}\n…(output too long, truncated)")
+    let head_end = s
+        .char_indices()
+        .nth(SHELL_OUTPUT_HEAD)
+        .map(|(i, _)| i)
+        .unwrap_or(s.len());
+    let tail_start = s
+        .char_indices()
+        .nth(total - SHELL_OUTPUT_TAIL)
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let omitted = total - SHELL_OUTPUT_HEAD - SHELL_OUTPUT_TAIL;
+    format!(
+        "{}\n\n…({omitted} chars omitted; showing first {SHELL_OUTPUT_HEAD} and last {SHELL_OUTPUT_TAIL} chars of {total} total)…\n\n{}",
+        &s[..head_end],
+        &s[tail_start..]
+    )
+}
+
+/// Validate an optional `cwd` argument for shell tools: must resolve strictly
+/// inside `root` (including canonicalization and symlink escape checks via
+/// `ensure_within_root`) and refer to an existing directory.
+pub(crate) async fn resolve_shell_cwd(
+    root: &Path,
+    raw: Option<&str>,
+    tool: &str,
+    texts: &astra_permission::SharedTextPack,
+) -> Result<PathBuf> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(root.to_path_buf());
+    };
+    let rel = crate::path_input::path_arg(tool, "cwd", raw, texts)?;
+    let resolved = astra_permission::ensure_within_root(root, &rel)?;
+    let meta = tokio::fs::metadata(&resolved).await.map_err(|e| {
+        Error::tool(
+            tool,
+            format!("invalid cwd '{raw}': {e} (must be an existing directory inside the project)"),
+        )
+    })?;
+    if !meta.is_dir() {
+        return Err(Error::tool(
+            tool,
+            format!("invalid cwd '{raw}': path is not a directory"),
+        ));
+    }
+    Ok(resolved)
 }
 
 struct ShellExecute {
@@ -249,6 +322,7 @@ impl AgentTool for ShellExecute {
             "type": "object",
             "properties": {
                 "command": { "type": "string", "description": "The command to execute (no $VAR-style interpolation; use literal values)" },
+                "cwd": { "type": "string", "description": "Optional working directory relative to the project root (must stay inside the project; defaults to the project root)" },
                 "timeout_secs": { "type": "integer", "description": "Timeout in seconds, default 120, max 300" }
             },
             "required": ["command"]
@@ -262,6 +336,13 @@ impl AgentTool for ShellExecute {
         if let Some(reason) = astra_permission::shell_veto_reason_with(command, &self.texts) {
             return Err(Error::tool("shell_execute", reason));
         }
+        let work_dir = resolve_shell_cwd(
+            &self.root,
+            args.get("cwd").and_then(|v| v.as_str()),
+            "shell_execute",
+            &self.texts,
+        )
+        .await?;
         let timeout = std::time::Duration::from_secs(
             args.get("timeout_secs")
                 .and_then(|v| v.as_u64())
@@ -282,7 +363,7 @@ impl AgentTool for ShellExecute {
         // same way they do in the user's terminal, even on GUI-launched
         // hosts whose inherited PATH misses them.
         cmd.env("PATH", astra_process::enriched_path());
-        cmd.current_dir(&self.root)
+        cmd.current_dir(&work_dir)
             .kill_on_drop(true)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
@@ -379,8 +460,8 @@ pub fn register_with_texts(
     texts: astra_permission::SharedTextPack,
 ) -> crate::tool::ToolRegistry {
     let description = format!(
-        "Run a shell command in the project root (e.g. pandoc/python/build tools); every execution asks the user for confirmation. \
-         The working directory is fixed to the project root; dangerous commands such as privilege escalation or deleting the root are forbidden (built-in rules that confirmation cannot lift).\n\n\
+        "Run a shell command in the project root (or a subdirectory via cwd); every execution asks the user for confirmation. \
+         Dangerous commands such as privilege escalation or deleting the root are forbidden (built-in rules that confirmation cannot lift).\n\n\
          Execution environment (write commands for THIS shell):\n{}",
         astra_process::shell::environment_summary()
     );
@@ -401,11 +482,24 @@ mod tests {
     // spawn) =====
 
     #[test]
-    fn caps_output_on_char_boundary() {
-        let s = "汉".repeat(SHELL_OUTPUT_CAP + 100);
+    fn caps_output_preserves_head_and_tail_on_char_boundary() {
+        let head_marker = "HEAD_MARKER_开始";
+        let tail_marker = "TAIL_MARKER_结束";
+        let s = format!(
+            "{head_marker}{}{tail_marker}",
+            "汉".repeat(SHELL_OUTPUT_CAP + 500)
+        );
         let capped = cap_output(s);
-        assert!(capped.chars().count() < SHELL_OUTPUT_CAP + 100);
-        assert!(capped.contains("truncated"));
+        assert!(
+            capped.starts_with(head_marker),
+            "head lost: {}",
+            &capped[..40]
+        );
+        assert!(capped.ends_with(tail_marker), "tail lost");
+        assert!(capped.contains("chars omitted"));
+        assert!(capped.contains(&format!(
+            "first {SHELL_OUTPUT_HEAD} and last {SHELL_OUTPUT_TAIL}"
+        )));
     }
 
     // ===== confined heuristic test table =====
@@ -432,6 +526,10 @@ mod tests {
         assert!(confined(root, "python3 gen.py > out/report.txt"));
         assert!(confined(root, "make 2> build/err.log"));
         assert!(confined(root, "cmd >> /Users/u/work/astra/log.txt"));
+        // Null-device redirects discard output without escaping the project.
+        assert!(confined(root, "make 2>/dev/null"));
+        assert!(confined(root, "rg foo src >/dev/null 2>&1"));
+        assert!(confined(root, "cmd &>/dev/null"));
     }
 
     #[test]
@@ -447,13 +545,68 @@ mod tests {
         // Absolute path outside the project
         assert!(!confined(root, "cat /etc/passwd"));
         assert!(!confined(root, "rm -rf /Users/u/work/other"));
+        // Non-redirect /dev/null argument is still treated as outside root.
+        assert!(!confined(root, "rm /dev/null"));
         // Redirect outside the project
         assert!(!confined(root, "echo hi > /tmp/x.txt"));
-        assert!(!confined(root, "make 2>/dev/null"));
+        assert!(!confined(root, "make 2>/tmp/err.log"));
         // cd to root/outer levels
         assert!(!confined(root, "cd / && ls"));
         // Sibling directory with a similar but different prefix
         assert!(!confined(root, "ls /Users/u/work/astra-evil/x"));
+    }
+
+    #[tokio::test]
+    async fn shell_cwd_runs_in_subdir_and_blocks_escapes() {
+        let root = std::env::temp_dir().join(format!("astra-shell-cwd-{}", std::process::id()));
+        let outside =
+            std::env::temp_dir().join(format!("astra-shell-cwd-out-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("sub/marker.txt"), "ok").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, root.join("escape_link")).unwrap();
+
+        let t = ShellExecute {
+            root: root.clone(),
+            texts: std::sync::Arc::new(astra_permission::TextPack::default()),
+            description: "test".into(),
+        };
+        let (c, _tok) = ctx();
+        let out = t
+            .call(json!({"command": "ls", "cwd": "sub"}), &c)
+            .await
+            .unwrap();
+        assert!(out.content.contains("marker.txt"), "{}", out.content);
+
+        // Path traversal escape is rejected.
+        let err = t
+            .call(json!({"command": "ls", "cwd": ".."}), &c)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::PathEscape(_)), "got: {err:?}");
+
+        // Symlink escape to outside root is rejected.
+        #[cfg(unix)]
+        {
+            let err = t
+                .call(json!({"command": "ls", "cwd": "escape_link"}), &c)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, Error::PathEscape(_)), "got: {err:?}");
+        }
+
+        // File path as cwd is rejected.
+        let err = t
+            .call(json!({"command": "ls", "cwd": "sub/marker.txt"}), &c)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not a directory"), "got: {err}");
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 
     // ===== Windows path rules (P0-4), runnable on any host =====

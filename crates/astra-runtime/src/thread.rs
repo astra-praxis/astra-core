@@ -4156,4 +4156,62 @@ mod tests {
             Err(Error::NotFound(_))
         ));
     }
+
+    #[tokio::test]
+    async fn incremental_flush_compaction_followed_by_tool_call_matches_memory_in_store() {
+        // Regression test for Batch A Item 3:
+        // Previously, Role::Compaction skipped `flush_last`, so when a compaction
+        // was followed by another tool call in the same Run, `hook_flushed` still
+        // counted the later tool messages, shifting the watermark and causing
+        // ThreadStore to miss Role::Compaction while duplicating the tail ToolResult.
+        let store: Arc<dyn ThreadStore> = Arc::new(InMemoryThreadStore::new());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let backend: Arc<dyn ModelBackend> = Arc::new(MockBackend::new(vec![
+            vec![tool_call_delta("c1", "echo")],
+            text_turn("【压缩摘要】已执行 c1"),
+            vec![tool_call_delta("c2", "echo")],
+            text_turn("【压缩摘要】已执行 c2"),
+            text_turn("终答"),
+        ]));
+        let mut config = ThreadConfig::new("t1", "系统提示");
+        config.policy = ToolPolicy {
+            allowed_readonly: vec!["echo".into()],
+            confirm_tools: vec![],
+        };
+        config.auto_compact_tokens = Some(1);
+        let thread = Thread::create(
+            Arc::clone(&store),
+            config,
+            backend,
+            R::new().register(EchoTool::ok("echo", "工具输出", log)),
+            Arc::new(AutoBridge(Decision::Allow)),
+        )
+        .await
+        .unwrap();
+        let tid = thread.thread_id().unwrap().clone();
+
+        let (handle, mut stream) = thread.send_stream("一问");
+        while stream.next_event().await.is_some() {}
+        assert!(
+            matches!(handle.outcome().await, RunOutcome::Completed { .. }),
+            "Run should complete"
+        );
+
+        let memory = thread.messages();
+        let stored = messages_json(store.as_ref(), &tid).await;
+        // [User, ToolUse(c1), ToolResult(c1), Compaction, ToolUse(c2), ToolResult(c2), Compaction, Assistant("终答")]
+        assert_eq!(memory.len(), 8, "expected 8 messages in memory");
+        assert_eq!(
+            stored.len(),
+            memory.len(),
+            "store message count must equal memory message count"
+        );
+        for (s, m) in stored.iter().zip(memory.iter()) {
+            assert_eq!(
+                s,
+                &serde_json::to_value(m).unwrap(),
+                "store and memory must match 1-to-1 with Role::Compaction preserved and no duplicates"
+            );
+        }
+    }
 }

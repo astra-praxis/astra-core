@@ -23,6 +23,21 @@ use std::sync::Arc;
 /// Cap on entries returned by one listing: large project roots (hundreds of
 /// hidden config files / generated dirs) would otherwise flood the context.
 const LIST_FILES_MAX_ENTRIES: usize = 200;
+/// Upper bound on raw directory entries scanned before sorting so an enormous
+/// directory cannot exhaust memory.
+const LIST_FILES_SCAN_CAP: usize = 10_000;
+
+fn format_byte_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else if bytes < 1024 * 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.1} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}
 
 pub(crate) struct ListFiles {
     root: PathBuf,
@@ -43,7 +58,7 @@ impl AgentTool for ListFiles {
         ToolRisk::Low
     }
     fn description(&self) -> &str {
-        "List files and subdirectories of a directory inside the project"
+        "List files and subdirectories of a directory inside the project (sorted by name, with file sizes)"
     }
     fn parameters_schema(&self) -> Value {
         json!({
@@ -61,8 +76,8 @@ impl AgentTool for ListFiles {
         // wrong for drive/UNC paths.
         let dir = crate::path_input::path_arg("list_files", "path", path, &self.texts)?;
         let full = ensure_within_root(&self.root, &dir)?;
-        let mut entries: Vec<String> = Vec::new();
-        let mut truncated = false;
+        let mut raw_entries: Vec<(String, String)> = Vec::new();
+        let mut scan_capped = false;
         let mut rd = tokio::fs::read_dir(&full)
             .await
             .map_err(|e| Error::tool("list_files", e.to_string()))?;
@@ -71,8 +86,8 @@ impl AgentTool for ListFiles {
             .await
             .map_err(|e| Error::tool("list_files", e.to_string()))?
         {
-            if entries.len() >= LIST_FILES_MAX_ENTRIES {
-                truncated = true;
+            if raw_entries.len() >= LIST_FILES_SCAN_CAP {
+                scan_capped = true;
                 break;
             }
             // `file_type()` does not follow symlinks, so a broken or escaping
@@ -82,23 +97,41 @@ impl AgentTool for ListFiles {
                 .file_type()
                 .await
                 .map_err(|e| Error::tool("list_files", e.to_string()))?;
-            let kind = if ft.is_dir() {
-                "dir"
+            let name = e.file_name().to_string_lossy().into_owned();
+            let rendered = if ft.is_dir() {
+                format!("{name} dir")
             } else if ft.is_symlink() {
-                "symlink"
+                format!("{name} symlink")
             } else {
-                "file"
+                match e.metadata().await {
+                    Ok(meta) => format!("{name} file ({})", format_byte_size(meta.len())),
+                    Err(_) => format!("{name} file"),
+                }
             };
-            entries.push(format!("{} {kind}", e.file_name().to_string_lossy()));
+            raw_entries.push((name, rendered));
         }
-        entries.sort();
+        // Sort deterministically BEFORE truncating so large directories always
+        // return the same lexicographical prefix instead of OS read_dir order.
+        raw_entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let total = raw_entries.len();
+        let truncated = total > LIST_FILES_MAX_ENTRIES || scan_capped;
+        let entries: Vec<String> = raw_entries
+            .into_iter()
+            .take(LIST_FILES_MAX_ENTRIES)
+            .map(|(_, rendered)| rendered)
+            .collect();
         Ok(ToolOutput::from(if entries.is_empty() {
             self.texts.fs_empty_directory()
         } else {
             let mut out = entries.join("\n");
             if truncated {
+                let total_label = if scan_capped {
+                    format!("{total}+")
+                } else {
+                    total.to_string()
+                };
                 out.push_str(&format!(
-                    "\n… more entries omitted (showing the first {LIST_FILES_MAX_ENTRIES}); list a subdirectory or use find_path/search_files to narrow the view"
+                    "\n… more entries omitted (showing the first {LIST_FILES_MAX_ENTRIES} of {total_label}, sorted by name); list a subdirectory or use find_path/search_files to narrow the view"
                 ));
             }
             out
@@ -853,23 +886,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_files_truncates_oversized_directories() {
+    async fn list_files_sorts_before_truncating_and_reports_sizes() {
         let root = tmp_root("list-trunc");
-        for i in 0..(LIST_FILES_MAX_ENTRIES + 5) {
-            std::fs::write(root.join(format!("f{i:03}.txt")), "x").unwrap();
+        // Write in reverse order so unsorted read_dir would likely miss f000.txt.
+        for i in (0..(LIST_FILES_MAX_ENTRIES + 5)).rev() {
+            std::fs::write(root.join(format!("f{i:03}.txt")), "hello").unwrap();
         }
         let tool = ListFiles {
             root: root.clone(),
             texts: test_texts(),
         };
         let out = tool.call(json!({"path": "."}), &ctx()).await.unwrap();
+        let lines: Vec<&str> = out.content.lines().collect();
+        assert_eq!(lines.len(), LIST_FILES_MAX_ENTRIES + 1);
+        assert_eq!(lines[0], "f000.txt file (5 B)");
+        assert_eq!(lines[LIST_FILES_MAX_ENTRIES - 1], "f199.txt file (5 B)");
         assert!(
-            out.content.contains("more entries omitted"),
+            lines[LIST_FILES_MAX_ENTRIES].contains("more entries omitted")
+                && lines[LIST_FILES_MAX_ENTRIES].contains("of 205, sorted by name"),
             "truncation hint missing: {}",
-            out.content
+            lines[LIST_FILES_MAX_ENTRIES]
         );
-        // 200 entries + one hint line: context stays bounded.
-        assert_eq!(out.content.lines().count(), LIST_FILES_MAX_ENTRIES + 1);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

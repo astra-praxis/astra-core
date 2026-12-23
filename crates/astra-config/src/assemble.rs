@@ -24,7 +24,10 @@ use astra_runtime::checkpoint::CheckpointStore;
 use astra_runtime::runtime::{AgentRuntimeBuilder, RuntimeShutdown};
 use astra_runtime::thread::ThreadConfig;
 use astra_runtime::thread_store::ThreadStore;
-use astra_store_sqlite::{SqliteArtifactRegistry, SqliteCheckpointStore, SqliteThreadStore};
+use astra_store_sqlite::{
+    SqliteArtifactRegistry, SqliteCheckpointStore, SqliteTaskStore, SqliteThreadStore,
+};
+use astra_task::TaskStore;
 use astra_tools::ToolRegistry;
 
 use crate::secret::SecretStore;
@@ -44,6 +47,8 @@ pub struct Assembly {
     pub artifact_registry: Option<Arc<dyn ArtifactRegistry>>,
     /// Present iff sqlite storage: shares the database file with `store`.
     pub checkpoint_store: Option<Arc<dyn CheckpointStore>>,
+    /// Present iff sqlite storage: shares the database file with `store`.
+    pub task_store: Option<Arc<dyn TaskStore>>,
     pub policy: ToolPolicy,
     /// Present iff `[mcp.servers]` has at least one enabled entry: the
     /// manager (not yet loaded — call `load`/`load_and_register` before
@@ -86,6 +91,7 @@ impl std::fmt::Debug for Assembly {
             .field("store", &self.store.is_some())
             .field("artifact_registry", &self.artifact_registry.is_some())
             .field("checkpoint_store", &self.checkpoint_store.is_some())
+            .field("task_store", &self.task_store.is_some())
             .field("policy", &self.policy)
             .field("mcp", &self.mcp.is_some())
             .field("project_root", &self.project_root)
@@ -169,6 +175,11 @@ pub async fn assemble(config: &AstraConfig) -> Result<Assembly> {
         }
     };
 
+    let task_store = match &storage_path {
+        None => None,
+        Some(path) => Some(Arc::new(SqliteTaskStore::open(path).await?) as Arc<dyn TaskStore>),
+    };
+
     let policy = match config.permission.preset {
         PermissionPreset::Standard => ToolPolicy::default(),
         PermissionPreset::Strict => ToolPolicy::strict(),
@@ -181,6 +192,7 @@ pub async fn assemble(config: &AstraConfig) -> Result<Assembly> {
         store,
         artifact_registry,
         checkpoint_store,
+        task_store,
         policy,
         mcp,
         project_root: config.resolved_workspace_root(),

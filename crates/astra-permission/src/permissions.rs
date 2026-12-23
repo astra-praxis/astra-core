@@ -122,12 +122,11 @@ impl ToolPolicy {
                 "undo_edit".into(),
                 "copy_path".into(),
                 "move_path".into(),
+                "delete_path".into(),
                 "create_directory".into(),
                 "shell_execute".into(),
                 "fetch".into(),
                 "search_web".into(),
-                "extract_document".into(),
-                "build_docx".into(),
             ],
         }
     }

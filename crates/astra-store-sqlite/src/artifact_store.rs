@@ -14,19 +14,15 @@
 //! the registry is decoupled from ThreadStore.
 
 use std::path::Path;
-use std::str::FromStr;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::SqlitePool;
 
 use astra_error::{Error, Result};
 use astra_events::{Artifact, ArtifactKind};
 use astra_runtime::artifact_registry::{ArtifactRecord, ArtifactRegistry, ArtifactStatus};
 use astra_runtime::thread_store::{unix_millis_now, ThreadId, UnixMillis};
-
-const MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
 fn storage(e: impl std::fmt::Display) -> Error {
     Error::Storage(e.to_string())
@@ -52,28 +48,15 @@ impl SqliteArtifactRegistry {
     /// Open (and migrate) a database file. Parent directories must exist;
     /// the file is created when missing.
     pub async fn open(path: &Path) -> Result<Self> {
-        let url = format!("sqlite:{}", path.display());
-        let options = SqliteConnectOptions::from_str(&url)
-            .map_err(storage)?
-            .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal);
-        Self::connect_with(options).await
+        let pool = crate::pool::open_file(path).await?;
+        tracing::debug!("sqlite artifact registry ready");
+        Ok(Self { pool })
     }
 
     /// Open an in-memory database (single connection: separate connections
     /// would see separate `:memory:` databases).
     pub async fn open_in_memory() -> Result<Self> {
-        let options = SqliteConnectOptions::from_str("sqlite::memory:").map_err(storage)?;
-        Self::connect_with(options).await
-    }
-
-    async fn connect_with(options: SqliteConnectOptions) -> Result<Self> {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(4)
-            .connect_with(options)
-            .await
-            .map_err(storage)?;
-        MIGRATOR.run(&pool).await.map_err(storage)?;
+        let pool = crate::pool::open_in_memory().await?;
         tracing::debug!("sqlite artifact registry ready");
         Ok(Self { pool })
     }
@@ -203,7 +186,13 @@ type RowWithSeq = (
 #[async_trait]
 impl ArtifactRegistry for SqliteArtifactRegistry {
     async fn record(&self, thread_id: &ThreadId, artifact: Artifact) -> Result<ArtifactRecord> {
-        let mut tx = self.pool.begin().await.map_err(storage)?;
+        // Reserve the writer up front so read-then-write version/seq allocation
+        // does not hit SQLITE_BUSY_SNAPSHOT on deferred lock upgrade.
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(storage)?;
 
         // Version = next per (thread_id, artifact_key); seq = next per thread.
         // Both allocated in-transaction; UNIQUE constraints are the defensive

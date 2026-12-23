@@ -176,8 +176,33 @@ pub fn security_veto_with(tool_name: &str, args: &Value, texts: &TextPack) -> Op
             .get("command")
             .and_then(Value::as_str)
             .and_then(|cmd| shell_veto_reason_with(cmd, texts)),
+        "delete_path" => args
+            .get("path")
+            .and_then(Value::as_str)
+            .and_then(|path| delete_path_veto_reason_with(path, texts)),
         _ => None,
     }
+}
+
+/// Hardcoded safety veto for `delete_path`: irrecoverable targets (project
+/// root, parent/home/filesystem root, or `.git` repository metadata) can never
+/// be deleted even with `recursive: true` or human confirmation.
+pub fn delete_path_veto_reason_with(path: &str, texts: &TextPack) -> Option<String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Some(texts.veto_rm_irrecoverable.clone());
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let stripped = normalized.trim_end_matches('/');
+    const DANGEROUS_DELETE_TARGETS: &[&str] = &[
+        "", ".", "./", "..", "../", "/", "/*", "~", "~/*", ".git", "./.git",
+    ];
+    if DANGEROUS_DELETE_TARGETS.contains(&normalized.as_str())
+        || DANGEROUS_DELETE_TARGETS.contains(&stripped)
+    {
+        return Some(texts.veto_rm_irrecoverable.clone());
+    }
+    None
 }
 
 /// Shell-command veto using the legacy default `TextPack::zh()`; hosts should
@@ -403,6 +428,29 @@ mod tests {
         assert!(security_veto("shell_execute", &json!({})).is_none());
         // Dispatch hits the shell_execute path
         assert!(security_veto("shell_execute", &json!({"command": "sudo x"})).is_some());
+    }
+
+    #[test]
+    fn delete_path_vetoes_irrecoverable_targets_even_with_recursive() {
+        for path in [
+            "", ".", "./", "..", "../", "/", "/*", "~", "~/", "~/*", ".git", "./.git", ".git/",
+        ] {
+            assert!(
+                security_veto("delete_path", &json!({"path": path, "recursive": true})).is_some(),
+                "should veto delete_path on: {path:?}"
+            );
+        }
+        // Targeted paths inside the project are not hard-vetoed (left to Confirm policy)
+        assert!(security_veto(
+            "delete_path",
+            &json!({"path": "tmp/old.txt", "recursive": false})
+        )
+        .is_none());
+        assert!(security_veto(
+            "delete_path",
+            &json!({"path": "out/cache", "recursive": true})
+        )
+        .is_none());
     }
 
     // ===== rule table tests =====

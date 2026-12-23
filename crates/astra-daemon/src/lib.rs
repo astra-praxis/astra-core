@@ -35,8 +35,8 @@ use astra_error::{Error, Result};
 use astra_relay::keys;
 use astra_relay::relay::{RelayClient, RelayEndpoint};
 use astra_runtime::{HubDefaults, HubEvent, HubFilter, SessionHub};
-use astra_store_sqlite::SqliteThreadStore;
-use astra_task::TaskManager;
+use astra_store_sqlite::{SqliteTaskStore, SqliteThreadStore};
+use astra_task::{TaskManager, TaskStore, DEFAULT_MAX_TASKS};
 use astra_tools::net_tools::SearchEngine;
 use astra_tools::tool::ToolRegistry;
 
@@ -160,9 +160,9 @@ pub async fn build_state(config: &AstraConfig, daemon: &DaemonConfig) -> Result<
 
     // The daemon always persists; fall back to SQLite under the astra home
     // when the config asks for in-memory storage.
-    let store = match assembly.store.clone() {
-        Some(store) => store,
-        None => {
+    let (store, task_store) = match (assembly.store.clone(), assembly.task_store.clone()) {
+        (Some(store), Some(task_store)) => (store, task_store),
+        _ => {
             let path = daemon.astra_home.join("data").join("daemon.db");
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).map_err(|error| {
@@ -172,11 +172,19 @@ pub async fn build_state(config: &AstraConfig, daemon: &DaemonConfig) -> Result<
                     ))
                 })?;
             }
-            Arc::new(SqliteThreadStore::open(&path).await?) as Arc<dyn astra_runtime::ThreadStore>
+            let thread_store = Arc::new(SqliteThreadStore::open(&path).await?)
+                as Arc<dyn astra_runtime::ThreadStore>;
+            let task_store = Arc::new(SqliteTaskStore::open(&path).await?) as Arc<dyn TaskStore>;
+            (thread_store, task_store)
         }
     };
 
-    let registry = build_registry(daemon.project_root.as_deref(), &daemon.astra_home);
+    let registry = build_registry(
+        daemon.project_root.as_deref(),
+        &daemon.astra_home,
+        task_store,
+    )
+    .await?;
     // The shared bridge is never used: SessionHub installs a per-session
     // bridge. Deny is the safe placeholder.
     let bridge = Arc::new(astra_permission::AutoBridge(astra_events::Decision::Deny));
@@ -213,13 +221,14 @@ pub async fn build_state(config: &AstraConfig, daemon: &DaemonConfig) -> Result<
     }))
 }
 
-/// Headless tool set: network, tasks, filesystem, docs, shell, background
+/// Headless tool set: network, tasks, filesystem, shell, background
 /// processes and skills (no desktop-only tools).
-fn build_registry(
+async fn build_registry(
     project_root: Option<&std::path::Path>,
     astra_home: &std::path::Path,
-) -> ToolRegistry {
-    let tasks = Arc::new(TaskManager::new(64, None));
+    task_store: Arc<dyn TaskStore>,
+) -> Result<ToolRegistry> {
+    let tasks = Arc::new(TaskManager::restore(DEFAULT_MAX_TASKS, None, task_store).await?);
     let processes = Arc::new(astra_tools::shell_background::ProcessManager::new());
     let registry =
         astra_tools::net_tools::register_with_search(ToolRegistry::new(), SearchEngine::default());
@@ -228,16 +237,16 @@ fn build_registry(
     // (same layering as desktop and CLI).
     let skill_dirs = astra_tools::skill_tools::layered_dirs(project_root, astra_home);
     let registry = astra_tools::skill_tools::register_dirs(registry, &skill_dirs);
-    match project_root {
+    let registry = match project_root {
         Some(root) => {
             let registry = astra_tools::fs_basic::register(registry, root);
             let registry = astra_tools::fs_tools::register(registry, root);
-            let registry = astra_tools::doc_tools::register(registry, root);
             let registry = astra_tools::shell_tool::register(registry, root);
             astra_tools::shell_background::register(registry, root, processes, Some(tasks))
         }
         None => registry,
-    }
+    };
+    Ok(registry)
 }
 
 fn machine_identity() -> (String, String) {
@@ -449,5 +458,150 @@ pub async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
+    }
+}
+
+#[cfg(test)]
+mod task_restore_tests {
+    use super::*;
+    use astra_task::task::{Task, TaskId, TaskResult, TaskSource, TaskStatus};
+    use astra_task::TaskRecord;
+    use astra_tools::tool::ToolContext;
+
+    fn dummy_ctx() -> ToolContext {
+        ToolContext {
+            project_root: None,
+            bridge: Arc::new(astra_permission::AutoBridge(astra_events::Decision::Allow)),
+            cancelled: CancellationToken::new(),
+            deadline: None,
+            run_id: None,
+            tool_call_id: None,
+        }
+    }
+
+    fn sample_record(id: &str, status: TaskStatus, result: Option<TaskResult>) -> TaskRecord {
+        TaskRecord {
+            task: Task {
+                id: TaskId(id.to_string()),
+                run_id: "run_prev".to_string(),
+                source: TaskSource::Shell {
+                    command: "echo hi".to_string(),
+                },
+                status,
+                created_at_ms: 100,
+                updated_at_ms: 200,
+                scope: None,
+            },
+            handle: None,
+            result,
+        }
+    }
+
+    #[tokio::test]
+    async fn build_registry_restores_persisted_tasks_and_marks_interrupted_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("daemon.db");
+        let store = Arc::new(SqliteTaskStore::open(&db).await.unwrap());
+
+        store
+            .save(&sample_record("task_1", TaskStatus::Running, None))
+            .await
+            .unwrap();
+        store
+            .save(&sample_record("task_2", TaskStatus::Cancelling, None))
+            .await
+            .unwrap();
+        store
+            .save(&sample_record(
+                "task_3",
+                TaskStatus::SubmissionUnknown,
+                None,
+            ))
+            .await
+            .unwrap();
+        store
+            .save(&sample_record(
+                "task_4",
+                TaskStatus::Completed,
+                Some(TaskResult::ok("saved output")),
+            ))
+            .await
+            .unwrap();
+
+        let registry = build_registry(None, dir.path(), store as Arc<dyn TaskStore>)
+            .await
+            .unwrap();
+        let status_tool = registry.get("task_status").expect("task_status tool");
+        let result_tool = registry.get("task_result").expect("task_result tool");
+        let ctx = dummy_ctx();
+
+        // Running and Cancelling become Failed (interrupted on restart).
+        let s1 = status_tool
+            .call(serde_json::json!({"task_id": "task_1"}), &ctx)
+            .await
+            .unwrap();
+        assert!(
+            s1.content.to_lowercase().contains("failed"),
+            "{}",
+            s1.content
+        );
+        let r1 = result_tool
+            .call(serde_json::json!({"task_id": "task_1"}), &ctx)
+            .await
+            .unwrap();
+        assert!(r1.content.contains("interrupted"), "{}", r1.content);
+
+        let s2 = status_tool
+            .call(serde_json::json!({"task_id": "task_2"}), &ctx)
+            .await
+            .unwrap();
+        assert!(
+            s2.content.to_lowercase().contains("failed"),
+            "{}",
+            s2.content
+        );
+
+        // SubmissionUnknown stays preserved (no auto-replay, no collapse to Failed):
+        // `task_result` rejects it as non-terminal rather than returning a terminal
+        // Failed result.
+        let r3_err = result_tool
+            .call(serde_json::json!({"task_id": "task_3"}), &ctx)
+            .await
+            .unwrap_err();
+        assert!(
+            r3_err.to_string().contains("not terminal"),
+            "task_3 should remain non-terminal SubmissionUnknown, got: {r3_err}"
+        );
+
+        // Completed keeps its persisted result.
+        let r4 = result_tool
+            .call(serde_json::json!({"task_id": "task_4"}), &ctx)
+            .await
+            .unwrap();
+        assert!(r4.content.contains("saved output"), "{}", r4.content);
+    }
+
+    #[tokio::test]
+    async fn build_registry_surfaces_task_store_restore_errors() {
+        struct FailingTaskStore;
+        #[async_trait::async_trait]
+        impl TaskStore for FailingTaskStore {
+            async fn save(&self, _record: &TaskRecord) -> Result<()> {
+                Ok(())
+            }
+            async fn get(&self, _id: &TaskId) -> Result<Option<TaskRecord>> {
+                Err(Error::Storage("sqlite corrupted".into()))
+            }
+            async fn load_all(&self) -> Result<Vec<TaskRecord>> {
+                Err(Error::Storage("sqlite corrupted".into()))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let err = build_registry(None, dir.path(), Arc::new(FailingTaskStore))
+            .await
+            .err()
+            .expect("restore failure must surface as Err, not be silently ignored");
+        assert!(err.to_string().contains("sqlite corrupted"), "{err}");
     }
 }

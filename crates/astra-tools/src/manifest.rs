@@ -125,7 +125,7 @@ mod tests {
     use crate::plan_tools::{PlanTracker, UpdatePlanTool};
     use crate::tool::ToolRegistry;
 
-    /// Full builtin registry (19 tools). No canonical host-side constructor
+    /// Full builtin registry (18 tools). No canonical host-side constructor
     /// exists — hosts assemble subsets, so the drift suite assembles its own
     /// complete set here. Keep in sync when a builtin tool is added: T1 will
     /// catch the omission.
@@ -140,7 +140,6 @@ mod tests {
         let reg = crate::fs_basic::register(reg, &root);
         let reg = crate::fs_tools::register(reg, &root);
         let reg = crate::shell_tool::register(reg, &root);
-        let reg = crate::doc_tools::register(reg, &root);
         let reg = crate::net_tools::register(reg);
         let reg = crate::skill_tools::register(reg, &skills);
         let reg = reg.register(AskUserTool::new(Arc::new(AutoAnswerBridge("x".into()))));
@@ -158,7 +157,7 @@ mod tests {
         names.sort();
         assert_eq!(
             names.len(),
-            19,
+            18,
             "builtin tool count changed; update T1/T2 tables"
         );
 
@@ -202,12 +201,11 @@ mod tests {
             "edit_file",
             "copy_path",
             "move_path",
+            "delete_path",
             "create_directory",
             "shell_execute",
             "fetch",
             "search_web",
-            "extract_document",
-            "build_docx",
             "ask_user",
         ] {
             assert!(
@@ -250,7 +248,6 @@ mod tests {
         assert_eq!(find("search_web").risk, ToolRisk::High);
         assert_eq!(find("write_file").risk, ToolRisk::Medium);
         assert_eq!(find("edit_file").risk, ToolRisk::Medium);
-        assert_eq!(find("build_docx").risk, ToolRisk::Medium);
         assert_eq!(find("read_file").risk, ToolRisk::Low);
         assert_eq!(find("update_plan").category, ToolCategory::Plan);
         assert_eq!(find("ask_user").category, ToolCategory::Interaction);

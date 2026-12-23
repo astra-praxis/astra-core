@@ -20,11 +20,14 @@ pub mod checkpoint_runtime;
 #[cfg(any(test, feature = "test-suite"))]
 #[doc(hidden)]
 pub mod checkpoint_store_suite;
+mod context_compaction;
+mod context_view;
 pub mod credential;
 pub mod execution_record;
 pub mod memory;
 pub mod outcome;
 pub mod prelude;
+mod project_rules;
 pub mod run;
 pub mod runtime;
 pub mod session_hub;
@@ -80,9 +83,9 @@ pub use astra_tools::tool::{
 pub use astra_tools::ChangeTracker;
 pub use astra_tools::ShellTaskBackend;
 pub use astra_tools::{
-    ask_tool, change_tracking, diff, doc_tools, file_state, fs_basic, fs_tools, generation_tools,
-    host_tools, manifest, net_tools, plan_tools, shell_background, shell_tool, skill_tools,
-    task_backend, task_tools, tool,
+    ask_tool, change_tracking, diff, file_state, fs_basic, fs_tools, generation_tools, host_tools,
+    manifest, net_tools, plan_tools, shell_background, shell_tool, skill_tools, task_backend,
+    task_tools, tool,
 };
 
 pub use astra_task as task;

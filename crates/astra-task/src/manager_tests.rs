@@ -31,6 +31,11 @@ impl TaskStore for MemStore {
         Ok(())
     }
 
+    async fn get(&self, id: &TaskId) -> Result<Option<TaskRecord>> {
+        let records = self.records.lock().await;
+        Ok(records.iter().find(|r| &r.task.id == id).cloned())
+    }
+
     async fn load_all(&self) -> Result<Vec<TaskRecord>> {
         Ok(self.records.lock().await.clone())
     }
@@ -617,4 +622,179 @@ fn scoped_task_without_scope_field_round_trips() {
     let json = r#"{"id":"task_1","run_id":"","source":{"kind":"internal","name":"x"},"status":"created","created_at_ms":0,"updated_at_ms":0}"#;
     let task: Task = serde_json::from_str(json).expect("deserialize legacy record");
     assert_eq!(task.scope, None);
+}
+
+// ===== Phase 1 Batch 4：容量分离、终态缓存淘汰与 Store 回读 =====
+
+#[tokio::test]
+async fn completed_tasks_do_not_exhaust_active_capacity() {
+    let store = Arc::new(MemStore::default());
+    // Active capacity = 2, terminal cache = 2.
+    let mgr = TaskManager::new(2, None)
+        .with_max_terminal_cache(2)
+        .with_store(store.clone())
+        .with_backend(Arc::new(LocalBackend::default()));
+
+    // Run 5 sequential tasks (> active cap 2 and > terminal cache cap 2).
+    let mut ids = Vec::new();
+    for i in 0..5 {
+        let v = mgr
+            .start(internal_req(&format!("sleep_5:res-{i}")))
+            .await
+            .expect("completed tasks must free active capacity");
+        assert_eq!(
+            wait_terminal(&mgr, &v.id, 2000).await,
+            TaskStatus::Completed
+        );
+        ids.push(v.id);
+    }
+    assert_eq!(mgr.active_len().await, 0);
+    assert_eq!(mgr.terminal_cache_len().await, 2);
+
+    // Evicted earliest task (ids[0]) is still persisted and readable via
+    // store read-through (status / refresh / result / cancel).
+    assert_eq!(mgr.status(&ids[0]).await.unwrap(), TaskStatus::Completed);
+    assert_eq!(mgr.refresh(&ids[0]).await.unwrap(), TaskStatus::Completed);
+    let res0 = mgr.result(&ids[0]).await.unwrap();
+    assert!(res0.ok);
+    assert_eq!(res0.text, "res-0");
+    let cancel_err = mgr.cancel(&ids[0]).await.unwrap_err();
+    assert!(cancel_err.to_string().contains("is terminal"));
+
+    // Store still holds all 5 records: eviction never deletes persistence.
+    flush_store().await;
+    assert_eq!(store.load_all().await.unwrap().len(), 5);
+    // Terminal cache stays bounded even after read-through backfill.
+    assert!(mgr.terminal_cache_len().await <= 2);
+}
+
+#[tokio::test]
+async fn store_error_is_distinct_from_not_found_on_cache_miss() {
+    struct BrokenReadStore;
+    #[async_trait]
+    impl TaskStore for BrokenReadStore {
+        async fn save(&self, _record: &TaskRecord) -> Result<()> {
+            Ok(())
+        }
+        async fn get(&self, _id: &TaskId) -> Result<Option<TaskRecord>> {
+            Err(Error::Storage("disk I/O error".into()))
+        }
+        async fn load_all(&self) -> Result<Vec<TaskRecord>> {
+            Ok(Vec::new())
+        }
+    }
+
+    let mgr = TaskManager::new(4, None).with_store(Arc::new(BrokenReadStore));
+    let err = mgr
+        .status(&TaskId("task_404".into()))
+        .await
+        .expect_err("storage failure must propagate");
+    assert!(
+        matches!(&err, Error::Storage(msg) if msg.contains("disk I/O error")),
+        "expected Error::Storage, got {err:?}"
+    );
+
+    // Compare with a healthy store where the id is genuinely absent -> NotFound.
+    let ok_mgr = TaskManager::new(4, None).with_store(Arc::new(MemStore::default()));
+    let not_found = ok_mgr
+        .status(&TaskId("task_404".into()))
+        .await
+        .expect_err("missing id must be NotFound");
+    assert!(
+        matches!(not_found, Error::NotFound(_)),
+        "expected Error::NotFound, got {not_found:?}"
+    );
+}
+
+#[tokio::test]
+async fn stale_store_read_through_never_overwrites_concurrent_live_update() {
+    use tokio::sync::Notify;
+
+    /// Store whose `get` pauses on a gate after returning a stale snapshot,
+    /// letting a concurrent `adopt` insert a live `Running` record with the
+    /// same TaskId (`task_1`) before read-through attempts to backfill.
+    struct GatedStaleStore {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+        stale: TaskRecord,
+    }
+
+    #[async_trait]
+    impl TaskStore for GatedStaleStore {
+        async fn save(&self, _record: &TaskRecord) -> Result<()> {
+            Ok(())
+        }
+        async fn get(&self, id: &TaskId) -> Result<Option<TaskRecord>> {
+            if id == &self.stale.task.id {
+                self.entered.notify_one();
+                self.release.notified().await;
+                return Ok(Some(self.stale.clone()));
+            }
+            Ok(None)
+        }
+        async fn load_all(&self) -> Result<Vec<TaskRecord>> {
+            Ok(Vec::new())
+        }
+    }
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let stale = TaskRecord {
+        task: Task {
+            id: TaskId("task_1".into()),
+            run_id: "run_old".into(),
+            source: TaskSource::Internal { name: "old".into() },
+            status: TaskStatus::Failed,
+            created_at_ms: 1,
+            updated_at_ms: 2,
+            scope: None,
+        },
+        handle: None,
+        result: Some(TaskResult::failed("stale failure")),
+    };
+    let mgr = Arc::new(
+        TaskManager::new(4, None).with_store(Arc::new(GatedStaleStore {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            stale,
+        })),
+    );
+
+    // Start a read-through on `task_1` (cache miss -> enters GatedStaleStore::get).
+    let reader = tokio::spawn({
+        let mgr = Arc::clone(&mgr);
+        async move { mgr.status(&TaskId("task_1".into())).await }
+    });
+    entered.notified().await;
+
+    // Concurrently mint `task_1` as a live Running task.
+    let live = mgr
+        .adopt(
+            "run_new".into(),
+            TaskSource::Internal {
+                name: "live".into(),
+            },
+            TaskHandle {
+                kind: "internal".into(),
+                external_id: "ext_1".into(),
+            },
+        )
+        .await
+        .expect("adopt");
+    assert_eq!(live.id.0, "task_1");
+
+    // Release the stale store read; backfill must NOT overwrite the live Running task.
+    release.notify_one();
+    let observed = reader.await.unwrap().unwrap();
+    assert_eq!(
+        observed,
+        TaskStatus::Running,
+        "live active record must win over stale store read-through"
+    );
+    assert_eq!(
+        mgr.status(&TaskId("task_1".into())).await.unwrap(),
+        TaskStatus::Running
+    );
+    assert_eq!(mgr.active_len().await, 1);
+    assert_eq!(mgr.terminal_cache_len().await, 0);
 }

@@ -504,12 +504,31 @@ async fn resolve_task_id(
     })
 }
 
+/// Head and tail character budgets when truncating background log output.
+const STATUS_OUTPUT_HEAD: usize = 2_000;
+const STATUS_OUTPUT_TAIL: usize = STATUS_OUTPUT_CAP - STATUS_OUTPUT_HEAD;
+
 fn cap_text(s: String) -> String {
-    if s.chars().count() <= STATUS_OUTPUT_CAP {
+    let total = s.chars().count();
+    if total <= STATUS_OUTPUT_CAP {
         return s;
     }
-    let truncated: String = s.chars().take(STATUS_OUTPUT_CAP).collect();
-    format!("{truncated}\n…(output too long, truncated)")
+    let head_end = s
+        .char_indices()
+        .nth(STATUS_OUTPUT_HEAD)
+        .map(|(i, _)| i)
+        .unwrap_or(s.len());
+    let tail_start = s
+        .char_indices()
+        .nth(total - STATUS_OUTPUT_TAIL)
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let omitted = total - STATUS_OUTPUT_HEAD - STATUS_OUTPUT_TAIL;
+    format!(
+        "{}\n\n…({omitted} chars omitted; showing first {STATUS_OUTPUT_HEAD} and last {STATUS_OUTPUT_TAIL} chars of {total} total)…\n\n{}",
+        &s[..head_end],
+        &s[tail_start..]
+    )
 }
 
 fn lossy_capped(bytes: &[u8]) -> String {
@@ -586,7 +605,8 @@ impl AgentTool for ShellBackground {
         json!({
             "type": "object",
             "properties": {
-                "command": { "type": "string", "description": "The command to run in the background (no $VAR-style interpolation; use literal values)" }
+                "command": { "type": "string", "description": "The command to run in the background (no $VAR-style interpolation; use literal values)" },
+                "cwd": { "type": "string", "description": "Optional working directory relative to the project root (must stay inside the project; defaults to the project root)" }
             },
             "required": ["command"]
         })
@@ -599,7 +619,14 @@ impl AgentTool for ShellBackground {
         if let Some(reason) = astra_permission::shell_veto_reason_with(command, &self.texts) {
             return Err(Error::tool("shell_background", reason));
         }
-        let id = self.manager.spawn(command, &self.root)?;
+        let work_dir = crate::shell_tool::resolve_shell_cwd(
+            &self.root,
+            args.get("cwd").and_then(|v| v.as_str()),
+            "shell_background",
+            &self.texts,
+        )
+        .await?;
+        let id = self.manager.spawn(command, &work_dir)?;
         // Adopt into the unified task runtime. run_id is observation-only (D1); a
         // failed adopt (e.g. max_tasks reached) never blocks the spawn.
         let adopted = match &self.tasks {
@@ -1433,6 +1460,20 @@ mod tests {
         assert_eq!(snap[0].command, "echo snap-line");
     }
     // ===== scope isolation (stamp at spawn, verify before every access) =====
+
+    #[test]
+    fn cap_text_preserves_head_and_tail_on_char_boundary() {
+        let head_marker = "BG_HEAD_开始";
+        let tail_marker = "BG_TAIL_结束";
+        let s = format!(
+            "{head_marker}{}{tail_marker}",
+            "日".repeat(STATUS_OUTPUT_CAP + 400)
+        );
+        let capped = cap_text(s);
+        assert!(capped.starts_with(head_marker));
+        assert!(capped.ends_with(tail_marker));
+        assert!(capped.contains("chars omitted"));
+    }
 
     #[tokio::test]
     async fn scoped_process_tasks_hidden_from_other_scope() {

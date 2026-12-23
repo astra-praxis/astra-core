@@ -714,6 +714,11 @@ impl crate::store::TaskStore for MemStore {
         Ok(())
     }
 
+    async fn get(&self, id: &crate::task::TaskId) -> Result<Option<crate::manager::TaskRecord>> {
+        let records = self.records.lock().await;
+        Ok(records.iter().find(|r| r.task.id.0 == id.0).cloned())
+    }
+
     async fn load_all(&self) -> Result<Vec<crate::manager::TaskRecord>> {
         Ok(self.records.lock().await.clone())
     }

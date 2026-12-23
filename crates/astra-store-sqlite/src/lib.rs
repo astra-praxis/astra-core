@@ -15,11 +15,9 @@
 //! runtime queries (no compile-time macros) so builds need no DATABASE_URL.
 
 use std::path::Path;
-use std::str::FromStr;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::SqlitePool;
 
 use astra_error::{Error, Result};
@@ -28,8 +26,6 @@ use astra_runtime::thread_store::{
     generate_thread_id, unix_millis_now, MessageRecord, ThreadId, ThreadQuery, ThreadRecord,
     ThreadStore,
 };
-
-const MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
 fn storage(e: impl std::fmt::Display) -> Error {
     Error::Storage(e.to_string())
@@ -50,31 +46,15 @@ impl SqliteThreadStore {
     /// Open (and migrate) a database file. Parent directories must exist;
     /// the file is created when missing.
     pub async fn open(path: &Path) -> Result<Self> {
-        let url = format!("sqlite:{}", path.display());
-        let options = SqliteConnectOptions::from_str(&url)
-            .map_err(storage)?
-            .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal)
-            .foreign_keys(true);
-        Self::connect_with(options).await
+        let pool = pool::open_file(path).await?;
+        tracing::debug!("sqlite thread store ready");
+        Ok(Self { pool })
     }
 
     /// Open an in-memory database (single connection: separate connections
     /// would see separate `:memory:` databases).
     pub async fn open_in_memory() -> Result<Self> {
-        let options = SqliteConnectOptions::from_str("sqlite::memory:")
-            .map_err(storage)?
-            .foreign_keys(true);
-        Self::connect_with(options).await
-    }
-
-    async fn connect_with(options: SqliteConnectOptions) -> Result<Self> {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(4)
-            .connect_with(options)
-            .await
-            .map_err(storage)?;
-        MIGRATOR.run(&pool).await.map_err(storage)?;
+        let pool = pool::open_in_memory().await?;
         tracing::debug!("sqlite thread store ready");
         Ok(Self { pool })
     }
@@ -379,6 +359,7 @@ pub fn shared(store: SqliteThreadStore) -> Arc<dyn ThreadStore> {
 
 mod artifact_store;
 mod checkpoint_store;
+mod pool;
 mod task_store;
 
 pub use artifact_store::{shared as shared_artifact_registry, SqliteArtifactRegistry};

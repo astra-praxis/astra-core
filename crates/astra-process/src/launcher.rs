@@ -85,6 +85,26 @@ impl CommandBuilder {
             .map_err(|source| map_spawn_error(&program, source))
     }
 
+    /// Resolve + spawn with piped stdout/stderr, `kill_on_drop(true)`, and an
+    /// isolated process group / Job Object so timeout or cancellation can
+    /// terminate the entire process tree.
+    pub async fn spawn_piped_in_group(
+        self,
+    ) -> Result<(tokio::process::Child, Option<crate::ProcessGroup>), ProcessError> {
+        let (mut cmd, program) = self.build().await?;
+        cmd.kill_on_drop(true)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let child = cmd
+            .spawn()
+            .map_err(|source| map_spawn_error(&program, source))?;
+        let group = crate::ProcessGroup::attach(&child);
+        Ok((child, group))
+    }
+
     async fn build(self) -> Result<(tokio::process::Command, String), ProcessError> {
         let resolved = resolve(&self.program).await;
         let mut cmd = tokio::process::Command::new(&resolved.program);

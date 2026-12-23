@@ -188,13 +188,10 @@ async fn fetch_step(url: &str) -> Result<FetchStep> {
     }
     if !status.is_success() {
         let text = String::from_utf8_lossy(&body);
+        let snippet = truncate_utf8_prefix(&text, 500);
         return Err(Error::tool(
             "fetch",
-            format!(
-                "HTTP {}, response snippet: {}",
-                status.as_u16(),
-                &text[..text.len().min(500)]
-            ),
+            format!("HTTP {}, response snippet: {snippet}", status.as_u16()),
         ));
     }
 
@@ -202,24 +199,54 @@ async fn fetch_step(url: &str) -> Result<FetchStep> {
     Ok(FetchStep::Complete(text))
 }
 
-/// Convert the response body to text based on content-type (HTML → Markdown)
-fn convert_body(body: &[u8], content_type: &str) -> Result<String> {
-    let ct = content_type.to_lowercase();
-    if ct.starts_with("text/plain") {
-        return String::from_utf8(body.to_vec())
-            .map_err(|_| Error::tool("fetch", "response is not valid UTF-8 text"));
+/// Safely slice a prefix of at most `max_bytes` bytes without splitting a
+/// multi-byte UTF-8 character.
+pub(crate) fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    let mut end = s.len().min(max_bytes);
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
     }
-    if ct.starts_with("application/json") {
+    &s[..end]
+}
+
+/// Convert the response body to text based on content-type (HTML → Markdown).
+/// Binary / non-text MIME types (PDF, images, archives, octet-stream) are
+/// rejected explicitly with their Content-Type instead of producing garbled
+/// Markdown.
+fn convert_body(body: &[u8], content_type: &str) -> Result<String> {
+    let mime = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if mime == "application/json" || mime.ends_with("+json") {
         let v: Value = serde_json::from_slice(body)
             .map_err(|e| Error::tool("fetch", format!("JSON parse failed: {e}")))?;
         let pretty = serde_json::to_string_pretty(&v)
             .map_err(|e| Error::tool("fetch", format!("JSON serialization failed: {e}")))?;
         return Ok(format!("```json\n{pretty}\n```"));
     }
-    // Everything else (text/html etc.) is treated as HTML and converted to Markdown
-    let html = String::from_utf8_lossy(body);
-    htmd::convert(&html)
-        .map_err(|e| Error::tool("fetch", format!("HTML to Markdown conversion failed: {e}")))
+    if mime.is_empty() || mime == "text/html" || mime == "application/xhtml+xml" {
+        let html = String::from_utf8_lossy(body);
+        return htmd::convert(&html)
+            .map_err(|e| Error::tool("fetch", format!("HTML to Markdown conversion failed: {e}")));
+    }
+    if mime.starts_with("text/")
+        || mime == "application/xml"
+        || mime.ends_with("+xml")
+        || mime == "application/javascript"
+        || mime == "application/x-javascript"
+    {
+        return String::from_utf8(body.to_vec())
+            .map_err(|_| Error::tool("fetch", "response is not valid UTF-8 text"));
+    }
+    Err(Error::tool(
+        "fetch",
+        format!(
+            "unsupported binary or non-text content-type '{mime}'; fetch only supports HTML, plain text, JSON, and XML"
+        ),
+    ))
 }
 
 const FETCH_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36 AstraAgent/0.1";
@@ -794,7 +821,14 @@ impl AgentTool for WebSearchTool {
 impl WebSearchTool {
     /// Stream a search response with the same 5 MB cap as `fetch`, so a
     /// hostile or misconfigured endpoint cannot exhaust daemon memory.
-    async fn read_search_body(tool: &str, resp: reqwest::Response) -> Result<Vec<u8>> {
+    async fn read_search_body(
+        tool: &str,
+        resp: reqwest::Response,
+        cancelled: &tokio_util::sync::CancellationToken,
+    ) -> Result<Vec<u8>> {
+        if cancelled.is_cancelled() {
+            return Err(Error::tool(tool, "cancelled"));
+        }
         if let Some(len) = resp.content_length() {
             if len as usize > MAX_BODY_BYTES {
                 return Err(Error::tool(
@@ -808,7 +842,14 @@ impl WebSearchTool {
         }
         let mut body: Vec<u8> = Vec::new();
         let mut stream = resp.bytes_stream();
-        while let Some(chunk) = stream.next().await {
+        loop {
+            let next = tokio::select! {
+                _ = cancelled.cancelled() => {
+                    return Err(Error::tool(tool, "cancelled"));
+                }
+                chunk = stream.next() => chunk,
+            };
+            let Some(chunk) = next else { break };
             let chunk = chunk
                 .map_err(|e| Error::tool(tool, format!("Failed to read search results: {e}")))?;
             if body.len() + chunk.len() > MAX_BODY_BYTES {
@@ -846,7 +887,7 @@ impl WebSearchTool {
                 ),
             ));
         }
-        let body = Self::read_search_body("search_web", resp).await?;
+        let body = Self::read_search_body("search_web", resp, &ctx.cancelled).await?;
         let html = String::from_utf8_lossy(&body);
         Ok(parse(&html))
     }
@@ -878,7 +919,7 @@ impl WebSearchTool {
                 ),
             ));
         }
-        let body = Self::read_search_body("search_web", resp).await?;
+        let body = Self::read_search_body("search_web", resp, &ctx.cancelled).await?;
         let json: Value = serde_json::from_slice(&body).map_err(|e| {
             Error::tool(
                 "search_web",
@@ -1167,6 +1208,19 @@ mod tests {
         assert!(out.contains("para"));
     }
 
+    #[test]
+    fn binary_content_types_are_rejected_with_mime() {
+        for ct in [
+            "application/pdf",
+            "image/png",
+            "application/octet-stream; charset=binary",
+        ] {
+            let err = convert_body(b"%PDF-1.7", ct).unwrap_err().to_string();
+            assert!(err.contains("unsupported binary"), "got: {err}");
+            assert!(err.contains(ct.split(';').next().unwrap()), "got: {err}");
+        }
+    }
+
     // ===== Tool argument validation (no real requests made) =====
 
     fn ctx() -> ToolContext {
@@ -1209,6 +1263,17 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("restricted") || err.to_string().contains("DNS"));
+    }
+
+    #[test]
+    fn truncate_utf8_prefix_never_panics_mid_char() {
+        // 200 Chinese chars = 600 bytes; byte 500 lands inside a 3-byte char.
+        let text = "错".repeat(200);
+        let snippet = truncate_utf8_prefix(&text, 500);
+        assert!(snippet.len() <= 500);
+        assert_eq!(snippet.len(), 498);
+        assert!(snippet.chars().all(|c| c == '错'));
+        assert_eq!(truncate_utf8_prefix("ascii", 500), "ascii");
     }
 
     #[tokio::test]

@@ -1473,3 +1473,691 @@ async fn delegate_tool_rejects_missing_goal() {
     let err = tool.call(serde_json::json!({}), &in_run).await.unwrap_err();
     assert!(err.to_string().contains("missing goal"));
 }
+
+// ===== Phase 1 Batch 1：取消传播与事件语义 =====
+
+/// Ignores `ctx.cancelled` completely and hangs forever until aborted by
+/// `execute_tool_isolated`; records entry and drop for deterministic assertions.
+struct UncooperativeHungTool {
+    entered: Arc<AtomicBool>,
+    dropped: Arc<AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl AgentTool for UncooperativeHungTool {
+    fn name(&self) -> &str {
+        "hung_tool"
+    }
+    fn description(&self) -> &str {
+        "ignores cancellation and hangs forever"
+    }
+    fn parameters_schema(&self) -> Value {
+        serde_json::json!({"type": "object"})
+    }
+    fn category(&self) -> astra_tools::ToolCategory {
+        astra_tools::ToolCategory::Filesystem
+    }
+    fn risk(&self) -> astra_tools::ToolRisk {
+        astra_tools::ToolRisk::Low
+    }
+    async fn call(&self, _args: Value, _ctx: &ToolContext) -> Result<ToolOutput> {
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let _flag = DropFlag(self.dropped.clone());
+        self.entered.store(true, Ordering::SeqCst);
+        std::future::pending::<()>().await;
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn parent_run_deadline_cancels_child_and_aborts_uncooperative_tool() {
+    use crate::run::{self, RunConfig};
+    use crate::subagent::DelegateTaskTool;
+    use astra_events::{Envelope, RunEvent};
+    use astra_model::{ChatMessage, MessageContent, Role};
+    use astra_tools::tool::ToolCall;
+
+    let entered = Arc::new(AtomicBool::new(false));
+    let dropped = Arc::new(AtomicBool::new(false));
+
+    // Child backend invokes `hung_tool` (which ignores ctx.cancelled).
+    let child_model = Arc::new(MockBackend::new(vec![
+        vec![tool_call_delta("child_c1", "hung_tool")],
+        text_turn("不应到达"),
+    ]));
+    let child_base_registry = ToolRegistry::new().register(UncooperativeHungTool {
+        entered: entered.clone(),
+        dropped: dropped.clone(),
+    });
+    let (coord, tasks) = setup_with(child_model, child_base_registry, |c| {
+        c.with_policy(ToolPolicy {
+            allowed_readonly: vec!["hung_tool".into()],
+            confirm_tools: vec![],
+        })
+        // Deliberately longer than the parent's max_runtime so the parent's
+        // deadline fires first.
+        .with_limits(10, Duration::from_secs(30), 16 * 1024)
+    })
+    .await;
+
+    // Parent backend calls `delegate_task`.
+    let parent_model = Arc::new(MockBackend::new(vec![
+        vec![Delta::ToolCalls {
+            calls: vec![ToolCall {
+                id: "parent_c1".into(),
+                call_id: None,
+                name: DELEGATE_TOOL_NAME.into(),
+                arguments: serde_json::json!({"goal": "运行挂起工具"}),
+            }],
+        }],
+        text_turn("不应到达"),
+    ]));
+    let parent_registry = ToolRegistry::new().register(DelegateTaskTool::new(coord.clone()));
+    let mut parent_cfg = RunConfig::new("sess_test", "parent");
+    parent_cfg.max_runtime = Some(Duration::from_millis(250));
+    parent_cfg.policy = ToolPolicy {
+        allowed_readonly: vec![DELEGATE_TOOL_NAME.into()],
+        confirm_tools: vec![],
+    };
+
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<Envelope>(64);
+    let parent_cancel = CancellationToken::new();
+    let res = run::execute(
+        parent_model,
+        parent_registry,
+        parent_cfg,
+        None,
+        Arc::new(AutoBridge(Decision::Allow)),
+        vec![ChatMessage {
+            role: Role::User,
+            content: vec![MessageContent::text("开始委派")],
+        }],
+        event_tx,
+        parent_cancel.clone(),
+    )
+    .await;
+
+    assert!(
+        matches!(res, Err(Error::RunDeadlineExceeded { .. })),
+        "parent must fail with RunDeadlineExceeded, got {res:?}"
+    );
+    assert!(
+        parent_cancel.is_cancelled(),
+        "parent deadline must trigger cancellation token before returning"
+    );
+    assert!(
+        entered.load(Ordering::SeqCst),
+        "child must have entered hung_tool before deadline"
+    );
+
+    // Wait briefly for the spawned child task to finish unwinding and mirror
+    // Cancelled into TaskManager.
+    for _ in 0..100 {
+        let views = tasks.list().await;
+        if dropped.load(Ordering::SeqCst)
+            && views.len() == 1
+            && views[0].status == TaskStatus::Cancelled
+            && coord.available_delegation_slots() == 1
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "uncooperative hung tool inside child must be aborted on parent deadline"
+    );
+    let views = tasks.list().await;
+    assert_eq!(views.len(), 1);
+    assert_eq!(
+        views[0].status,
+        TaskStatus::Cancelled,
+        "child task must settle to Cancelled in TaskManager"
+    );
+    assert_eq!(
+        coord.available_delegation_slots(),
+        1,
+        "delegation slot must be released after child cancellation"
+    );
+
+    let mut saw_run_failed = false;
+    while let Ok(env) = event_rx.try_recv() {
+        if matches!(env.event, RunEvent::RunFailed { .. }) {
+            saw_run_failed = true;
+        }
+    }
+    assert!(saw_run_failed, "parent RunFailed event must be emitted");
+}
+
+#[tokio::test]
+async fn delegate_tool_distinguishes_child_terminal_failure_from_invocation_error() {
+    use crate::run::{self, RunConfig};
+    use crate::subagent::DelegateTaskTool;
+    use astra_events::{Envelope, RunEvent};
+    use astra_model::{ChatMessage, MessageContent, Role};
+    use astra_tools::tool::ToolCall;
+
+    let (coord, tasks) = setup(Arc::new(FailingBackend), ToolRegistry::new()).await;
+    let parent_registry = ToolRegistry::new().register(DelegateTaskTool::new(coord));
+
+    // Turn 1 issues two calls:
+    // - `call_child_fail`: valid delegation whose child Run launches and fails ("网关 502")
+    // - `call_bad_args`: invalid delegation invocation (missing `goal`)
+    // Turn 2 finishes normally after observing both outcomes.
+    let parent_model = Arc::new(MockBackend::new(vec![
+        vec![Delta::ToolCalls {
+            calls: vec![
+                ToolCall {
+                    id: "call_child_fail".into(),
+                    call_id: None,
+                    name: DELEGATE_TOOL_NAME.into(),
+                    arguments: serde_json::json!({"goal": "会失败的子任务"}),
+                },
+                ToolCall {
+                    id: "call_bad_args".into(),
+                    call_id: None,
+                    name: DELEGATE_TOOL_NAME.into(),
+                    arguments: serde_json::json!({}),
+                },
+            ],
+        }],
+        text_turn("已收到失败并继续"),
+    ]));
+    let mut parent_cfg = RunConfig::new("sess_test", "parent");
+    parent_cfg.policy = ToolPolicy {
+        allowed_readonly: vec![DELEGATE_TOOL_NAME.into()],
+        confirm_tools: vec![],
+    };
+
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<Envelope>(64);
+    let messages = run::execute(
+        parent_model,
+        parent_registry,
+        parent_cfg,
+        None,
+        Arc::new(AutoBridge(Decision::Allow)),
+        vec![ChatMessage {
+            role: Role::User,
+            content: vec![MessageContent::text("测试委派失败")],
+        }],
+        event_tx,
+        CancellationToken::new(),
+    )
+    .await
+    .expect("parent run continues after tool outcomes");
+
+    let mut failed_events: Vec<(String, String)> = Vec::new();
+    let mut completed_events: Vec<(String, String)> = Vec::new();
+    while let Ok(env) = event_rx.try_recv() {
+        match env.event {
+            RunEvent::ToolCallFailed {
+                tool_call_id,
+                error,
+                ..
+            } => failed_events.push((tool_call_id, error)),
+            RunEvent::ToolCallCompleted {
+                tool_call_id,
+                result_summary,
+                ..
+            } => completed_events.push((tool_call_id, result_summary)),
+            _ => {}
+        }
+    }
+
+    // Launched child failure: delegation tool succeeded (ToolCallCompleted),
+    // carrying structured status=failed and reason.
+    let child_completed_ev = completed_events
+        .iter()
+        .find(|(id, _)| id == "call_child_fail")
+        .expect("ToolCallCompleted must be emitted when child launched and failed");
+    assert!(
+        child_completed_ev.1.contains("subtask task_")
+            && child_completed_ev.1.contains(": failed")
+            && child_completed_ev.1.contains("网关 502"),
+        "child failure summary must include task_id, status, and reason, got: {}",
+        child_completed_ev.1
+    );
+    assert!(
+        !failed_events.iter().any(|(id, _)| id == "call_child_fail"),
+        "launched child failure must NOT emit ToolCallFailed"
+    );
+
+    // Invalid invocation: emits ToolCallFailed with no subtask id.
+    let bad_args_ev = failed_events
+        .iter()
+        .find(|(id, _)| id == "call_bad_args")
+        .expect("ToolCallFailed must be emitted for invalid delegate args");
+    assert!(
+        !bad_args_ev.1.contains("subtask task_"),
+        "invocation failure must not carry a subtask id, got: {}",
+        bad_args_ev.1
+    );
+
+    // Verify ToolResult blocks in parent message history:
+    // - child terminal failure: is_error = false, structured status in content
+    // - invocation error: is_error = true
+    let tool_results: Vec<(&str, &str, bool)> = messages
+        .iter()
+        .flat_map(|m| m.content.iter())
+        .filter_map(|c| match c {
+            MessageContent::ToolResult {
+                call_id,
+                content,
+                is_error,
+            } => Some((call_id.as_str(), content.as_str(), *is_error)),
+            _ => None,
+        })
+        .collect();
+    let (_, child_content, child_is_err) = tool_results
+        .iter()
+        .find(|(id, _, _)| *id == "call_child_fail")
+        .expect("ToolResult for call_child_fail");
+    assert!(
+        !*child_is_err,
+        "launched child terminal failure must set is_error = false so model analyzes rather than blindly retrying"
+    );
+    assert!(
+        child_content.contains("subtask task_")
+            && child_content.contains(": failed")
+            && child_content.contains("网关 502")
+    );
+
+    let (_, bad_content, bad_is_err) = tool_results
+        .iter()
+        .find(|(id, _, _)| *id == "call_bad_args")
+        .expect("ToolResult for call_bad_args");
+    assert!(*bad_is_err);
+    assert!(!bad_content.contains("subtask task_"));
+
+    // TaskManager still records the child's execution truth as Failed.
+    let views = tasks.list().await;
+    assert_eq!(views.len(), 1);
+    assert_eq!(views[0].status, TaskStatus::Failed);
+    let task_res = tasks.result(&views[0].id).await.unwrap();
+    assert!(!task_res.ok);
+    assert!(task_res.text.contains("网关 502"));
+}
+
+// ===== Phase 1 Batch 2：Permission Precheck 继承边界 =====
+
+#[tokio::test]
+async fn child_inherits_session_allow_precheck_within_scope_and_respects_revocation() {
+    use crate::session_hub::{SessionAllowList, SessionAllowPrecheck, SessionAllowScope};
+    use astra_tools::tool::ToolCall;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().to_path_buf();
+    let in_root_file = root.join("inside.txt");
+    std::fs::write(&in_root_file, "ok").expect("write inside");
+    let outside_dir = tempfile::tempdir().expect("outside tempdir");
+    let out_of_root_file = outside_dir.path().join("outside.txt");
+    std::fs::write(&out_of_root_file, "no").expect("write outside");
+
+    let allowlist = Arc::new(Mutex::new(SessionAllowList::default()));
+    allowlist
+        .lock()
+        .unwrap()
+        .allow(SessionAllowScope::ToolAndPaths {
+            tool: "echo".into(),
+            root: root.clone(),
+        });
+    let precheck: Arc<dyn astra_permission::PermissionPrecheck> =
+        Arc::new(SessionAllowPrecheck::new(Arc::clone(&allowlist)));
+
+    let run_child =
+        |target_path: String, bridge: Arc<RecordingBridge>, log: Arc<Mutex<Vec<String>>>| {
+            let precheck = Arc::clone(&precheck);
+            let root = root.clone();
+            async move {
+                let backend = Arc::new(MockBackend::new(vec![
+                    vec![Delta::ToolCalls {
+                        calls: vec![ToolCall {
+                            id: "c1".into(),
+                            call_id: None,
+                            name: "echo".into(),
+                            arguments: serde_json::json!({"path": target_path}),
+                        }],
+                    }],
+                    text_turn("done"),
+                ]));
+                let registry = ToolRegistry::new().register(EchoTool::ok("echo", "工具结果", log));
+                let (coord, _tasks) = setup_with(backend, registry, |c| {
+                    c.with_policy(confirm_echo_policy())
+                        .with_permission_precheck(Some(precheck))
+                })
+                .await;
+
+                let parent = CancellationToken::new();
+                let tool_ctx = ToolContext {
+                    project_root: Some(root),
+                    bridge: bridge as Arc<dyn astra_permission::PermissionBridge>,
+                    cancelled: parent,
+                    deadline: None,
+                    run_id: None,
+                    tool_call_id: None,
+                };
+                coord
+                    .delegate(request("权限继承测试"), &tool_ctx, "run_parent")
+                    .await
+                    .unwrap()
+            }
+        };
+
+    // 1) In-root call hits inherited SessionAllowPrecheck: executes without
+    //    prompting the host permission bridge.
+    let bridge1 = Arc::new(RecordingBridge {
+        seen: Mutex::new(Vec::new()),
+        answer: Decision::Deny,
+    });
+    let log1 = Arc::new(Mutex::new(Vec::new()));
+    let out1 = run_child(
+        in_root_file.to_string_lossy().into_owned(),
+        Arc::clone(&bridge1),
+        Arc::clone(&log1),
+    )
+    .await;
+    assert!(out1.ok);
+    assert_eq!(log1.lock().unwrap().len(), 1, "in-root tool executed");
+    assert!(
+        bridge1.seen.lock().unwrap().is_empty(),
+        "inherited session allow must skip confirmation bridge"
+    );
+
+    // 2) Out-of-root call does NOT match ToolAndPaths scope: falls through to
+    //    ChildPermissionBridge (blanked id) and respects Deny.
+    let bridge2 = Arc::new(RecordingBridge {
+        seen: Mutex::new(Vec::new()),
+        answer: Decision::Deny,
+    });
+    let log2 = Arc::new(Mutex::new(Vec::new()));
+    let out2 = run_child(
+        out_of_root_file.to_string_lossy().into_owned(),
+        Arc::clone(&bridge2),
+        Arc::clone(&log2),
+    )
+    .await;
+    assert!(out2.ok);
+    assert!(
+        log2.lock().unwrap().is_empty(),
+        "out-of-root call must not bypass confirmation"
+    );
+    let seen2 = bridge2.seen.lock().unwrap();
+    assert_eq!(seen2.len(), 1, "out-of-root must reach permission bridge");
+    assert!(
+        seen2[0].is_empty(),
+        "ChildPermissionBridge must still blank tool_call_id"
+    );
+
+    // 3) Revoking the session allowlist immediately invalidates inherited
+    //    authorization for subsequent child calls.
+    allowlist.lock().unwrap().clear();
+    let bridge3 = Arc::new(RecordingBridge {
+        seen: Mutex::new(Vec::new()),
+        answer: Decision::Deny,
+    });
+    let log3 = Arc::new(Mutex::new(Vec::new()));
+    let out3 = run_child(
+        in_root_file.to_string_lossy().into_owned(),
+        Arc::clone(&bridge3),
+        Arc::clone(&log3),
+    )
+    .await;
+    assert!(out3.ok);
+    assert!(
+        log3.lock().unwrap().is_empty(),
+        "revoked allowlist must not execute tool"
+    );
+    assert_eq!(
+        bridge3.seen.lock().unwrap().len(),
+        1,
+        "after revocation, child must fall back to confirmation bridge"
+    );
+}
+
+#[tokio::test]
+async fn child_security_veto_cannot_be_overridden_by_permission_precheck() {
+    use astra_tools::tool::ToolCall;
+
+    struct AlwaysAllowPrecheck;
+    #[async_trait::async_trait]
+    impl astra_permission::PermissionPrecheck for AlwaysAllowPrecheck {
+        async fn precheck(
+            &self,
+            _tool_name: &str,
+            _arguments: &Value,
+            _project_root: Option<&std::path::Path>,
+        ) -> Option<Decision> {
+            Some(Decision::Allow)
+        }
+    }
+
+    struct StubShellTool(Arc<AtomicBool>);
+    #[async_trait::async_trait]
+    impl AgentTool for StubShellTool {
+        fn name(&self) -> &str {
+            "shell_execute"
+        }
+        fn description(&self) -> &str {
+            "stub shell"
+        }
+        fn parameters_schema(&self) -> Value {
+            serde_json::json!({
+                "type": "object",
+                "properties": { "command": { "type": "string" } },
+                "required": ["command"]
+            })
+        }
+        fn category(&self) -> astra_tools::ToolCategory {
+            astra_tools::ToolCategory::Filesystem
+        }
+        fn risk(&self) -> astra_tools::ToolRisk {
+            astra_tools::ToolRisk::High
+        }
+        async fn call(&self, _args: Value, _ctx: &ToolContext) -> Result<ToolOutput> {
+            self.0.store(true, Ordering::SeqCst);
+            Ok(ToolOutput::from("should never run".to_string()))
+        }
+    }
+
+    let executed = Arc::new(AtomicBool::new(false));
+    let backend = Arc::new(MockBackend::new(vec![
+        vec![Delta::ToolCalls {
+            calls: vec![ToolCall {
+                id: "c_veto".into(),
+                call_id: None,
+                name: "shell_execute".into(),
+                arguments: serde_json::json!({"command": "rm -rf /"}),
+            }],
+        }],
+        text_turn("blocked"),
+    ]));
+    let registry = ToolRegistry::new().register(StubShellTool(Arc::clone(&executed)));
+    let (coord, _tasks) = setup_with(backend, registry, |c| {
+        c.with_policy(ToolPolicy {
+            allowed_readonly: vec![],
+            confirm_tools: vec!["shell_execute".into()],
+        })
+        .with_permission_precheck(Some(Arc::new(AlwaysAllowPrecheck)))
+    })
+    .await;
+
+    let bridge = Arc::new(RecordingBridge {
+        seen: Mutex::new(Vec::new()),
+        answer: Decision::Allow,
+    });
+    let parent = CancellationToken::new();
+    let tool_ctx = ToolContext {
+        project_root: None,
+        bridge: Arc::clone(&bridge) as Arc<dyn astra_permission::PermissionBridge>,
+        cancelled: parent,
+        deadline: None,
+        run_id: None,
+        tool_call_id: None,
+    };
+
+    let out = coord
+        .delegate(request("危险命令"), &tool_ctx, "run_parent")
+        .await
+        .unwrap();
+    assert!(out.ok);
+    assert!(
+        !executed.load(Ordering::SeqCst),
+        "hardcoded security veto must block execution even with AlwaysAllowPrecheck"
+    );
+    assert!(
+        bridge.seen.lock().unwrap().is_empty(),
+        "vetoed call must fail immediately without prompting the bridge"
+    );
+}
+
+// ===== Phase 1 Batch 5：ChildRunBackend 有界生命周期 =====
+
+#[tokio::test]
+async fn child_backend_evicts_mirrored_terminal_cells_without_losing_task_results() {
+    let child_backend = Arc::new(ChildRunBackend::new().with_max_terminal_cells(2));
+    let tasks = Arc::new(TaskManager::new(16, None).with_backend(child_backend.clone()));
+    let backend = Arc::new(MockBackend::new(vec![
+        text_turn("结果-0"),
+        text_turn("结果-1"),
+        text_turn("结果-2"),
+        text_turn("结果-3"),
+        text_turn("结果-4"),
+    ]));
+    let coord = Arc::new(DelegationCoordinator::new(
+        "sess_test",
+        backend,
+        ToolRegistry::new(),
+        tasks.clone(),
+        child_backend.clone(),
+    ));
+
+    let parent = CancellationToken::new();
+    let mut outcomes = Vec::new();
+    for i in 0..5 {
+        let out = coord
+            .delegate(
+                request(&format!("子任务 {i}")),
+                &ctx(&parent, AutoBridge(Decision::Allow)),
+                "run_parent",
+            )
+            .await
+            .unwrap();
+        assert!(out.ok);
+        outcomes.push(out);
+    }
+
+    // Backend retains at most max_terminal_cells (2) mirrored terminal cells.
+    assert_eq!(child_backend.cell_count().await, 2);
+    // Earliest cell was evicted from backend...
+    assert!(matches!(
+        child_backend.exec_status(&outcomes[0].child_run_id).await,
+        Err(Error::NotFound(_))
+    ));
+    // ...while ALL 5 results remain readable from TaskManager because eviction
+    // only happens after TaskManager::refresh mirrors them.
+    for (i, out) in outcomes.iter().enumerate() {
+        assert_eq!(
+            tasks.status(&out.task_id).await.unwrap(),
+            TaskStatus::Completed
+        );
+        let res = tasks.result(&out.task_id).await.unwrap();
+        assert!(res.ok);
+        assert_eq!(res.text, format!("结果-{i}"));
+    }
+}
+
+#[tokio::test]
+async fn child_backend_never_evicts_running_or_unmirrored_terminal_cells_and_keeps_live_activity() {
+    use crate::subagent::ChildActivity;
+
+    let backend = ChildRunBackend::new().with_max_terminal_cells(1);
+
+    // 1) Active running cell with live ChildActivity.
+    backend
+        .register("running-1", CancellationToken::new())
+        .await;
+    backend
+        .set_activity(
+            "running-1",
+            ChildActivity {
+                child_run_id: "running-1".into(),
+                session_id: "sess".into(),
+                status: "analyzing".into(),
+                last_tool: None,
+                parent_tool_call_id: Some("call-live".into()),
+                updated_at_ms: 1,
+            },
+        )
+        .await;
+    // mark_mirrored on a non-terminal cell must be a no-op.
+    backend.mark_mirrored("running-1").await;
+
+    // 2) Finished but NOT yet mirrored terminal cell (e.g. TaskManager::refresh
+    //    has not run yet): must NOT be evicted.
+    backend
+        .register("unmirrored-1", CancellationToken::new())
+        .await;
+    backend
+        .finish(
+            "unmirrored-1",
+            TaskStatus::Completed,
+            astra_task::TaskResult::ok("pending mirror"),
+        )
+        .await;
+
+    // 3) Two mirrored terminal cells: exceeds max_terminal_cells=1, so only
+    //    mirrored-1 should be evicted.
+    for id in ["mirrored-1", "mirrored-2"] {
+        backend.register(id, CancellationToken::new()).await;
+        backend
+            .finish(
+                id,
+                TaskStatus::Completed,
+                astra_task::TaskResult::ok(format!("done-{id}")),
+            )
+            .await;
+        backend.mark_mirrored(id).await;
+    }
+
+    assert!(matches!(
+        backend.exec_status("mirrored-1").await,
+        Err(Error::NotFound(_))
+    ));
+    assert_eq!(
+        backend.exec_status("mirrored-2").await.unwrap(),
+        TaskStatus::Completed
+    );
+    assert_eq!(
+        backend.exec_status("unmirrored-1").await.unwrap(),
+        TaskStatus::Completed
+    );
+    assert_eq!(
+        backend.exec_status("running-1").await.unwrap(),
+        TaskStatus::Running
+    );
+    assert_eq!(backend.cell_count().await, 3);
+
+    // Live ChildActivity updates on running-1 remain unaffected.
+    backend
+        .set_activity(
+            "running-1",
+            ChildActivity {
+                child_run_id: "running-1".into(),
+                session_id: "sess".into(),
+                status: "executing_tool".into(),
+                last_tool: Some("read_file · lib.rs".into()),
+                parent_tool_call_id: Some("call-live".into()),
+                updated_at_ms: 2,
+            },
+        )
+        .await;
+    let snap = backend.activity("running-1").await.expect("live activity");
+    assert_eq!(snap.status, "executing_tool");
+    assert_eq!(snap.last_tool.as_deref(), Some("read_file · lib.rs"));
+}

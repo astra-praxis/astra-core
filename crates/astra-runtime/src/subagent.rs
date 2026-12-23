@@ -17,14 +17,14 @@
 //! - timeout maps to `Cancelled` (the public state machine is never
 //!   extended) with the timeout reason preserved in the result text.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
 use astra_error::{Error, Result};
 use astra_model::{ChatMessage, MessageContent, ModelBackend, Role};
 use astra_permission::texts::SharedTextPack;
-use astra_permission::{RuleProvider, ToolPolicy};
+use astra_permission::{PermissionPrecheck, RuleProvider, ToolPolicy};
 use astra_task::backend::{CancelOutcome, TaskBackend};
 use astra_task::task::{Task, TaskHandle, TaskId, TaskResult, TaskSource, TaskStatus};
 use astra_task::TaskManager;
@@ -60,6 +60,10 @@ pub const MAX_INSTRUCTIONS_BYTES: usize = 8 * 1024;
 pub const DEFAULT_SUMMARY_BYTES: usize = 16 * 1024;
 /// Default wall-clock ceiling per delegation.
 pub const DEFAULT_CHILD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// Default bounded in-memory retention of mirrored terminal child Run cells
+/// in [`ChildRunBackend`]. Active cells and unmirrored terminal cells are
+/// never evicted.
+pub const DEFAULT_MAX_TERMINAL_CELLS: usize = 256;
 
 /// Byte cap for the tool-args preview retained in [`ChildActivity`]. The
 /// runtime's own `args_summary` is already bounded; this is a defensive
@@ -153,6 +157,15 @@ struct ChildRunState {
     activity: Mutex<Option<ChildActivity>>,
 }
 
+#[derive(Default)]
+struct ChildRunBackendState {
+    cells: HashMap<String, Arc<ChildRunState>>,
+    /// FIFO order of terminal cells confirmed mirrored into `TaskManager`.
+    /// Only cells in this queue are eligible for bounded eviction; active
+    /// cells and unmirrored terminal cells are never evicted.
+    mirrored_terminal_order: VecDeque<String>,
+}
+
 /// Backend for the `"subagent"` kind. Holds the execution-truth cells for
 /// delegated child Runs; the TaskManager mirrors terminal phases through its
 /// `refresh` path.
@@ -160,7 +173,8 @@ struct ChildRunState {
 /// Not `start`-able: the delegating coordinator starts the child Run itself
 /// and hands the live handle over via `TaskManager::adopt`.
 pub struct ChildRunBackend {
-    state: Mutex<HashMap<String, Arc<ChildRunState>>>,
+    state: Mutex<ChildRunBackendState>,
+    max_terminal_cells: usize,
 }
 
 impl Default for ChildRunBackend {
@@ -172,14 +186,27 @@ impl Default for ChildRunBackend {
 impl ChildRunBackend {
     pub fn new() -> Self {
         Self {
-            state: Mutex::new(HashMap::new()),
+            state: Mutex::new(ChildRunBackendState::default()),
+            max_terminal_cells: DEFAULT_MAX_TERMINAL_CELLS,
         }
+    }
+
+    /// Bound how many mirrored terminal cells are retained in memory.
+    /// Active cells and unmirrored terminal cells are never evicted.
+    pub fn with_max_terminal_cells(mut self, max_terminal_cells: usize) -> Self {
+        self.max_terminal_cells = max_terminal_cells;
+        self
+    }
+
+    /// Current number of cells held in memory (diagnostics / tests).
+    pub async fn cell_count(&self) -> usize {
+        self.state.lock().await.cells.len()
     }
 
     /// Register the execution cell before the child Run starts. The cell starts `Running`; cancellation flows
     /// through the provided token.
     pub async fn register(&self, child_run_id: &str, cancel: CancellationToken) {
-        self.state.lock().await.insert(
+        self.state.lock().await.cells.insert(
             child_run_id.to_string(),
             Arc::new(ChildRunState {
                 status: Mutex::new(TaskStatus::Running),
@@ -194,7 +221,11 @@ impl ChildRunBackend {
     /// failed before execution started (zero-residue rejection path).
     pub async fn remove(&self, child_run_id: &str) {
         self.clear_activity(child_run_id).await;
-        self.state.lock().await.remove(child_run_id);
+        let mut guard = self.state.lock().await;
+        guard.cells.remove(child_run_id);
+        guard
+            .mirrored_terminal_order
+            .retain(|id| id != child_run_id);
     }
 
     /// THE single completion path: only the delegating awaiter
@@ -202,7 +233,7 @@ impl ChildRunBackend {
     /// a second call never overwrites an observed terminal.
     pub async fn finish(&self, child_run_id: &str, status: TaskStatus, result: TaskResult) {
         self.clear_activity(child_run_id).await;
-        let Some(cell) = self.state.lock().await.get(child_run_id).cloned() else {
+        let Some(cell) = self.state.lock().await.cells.get(child_run_id).cloned() else {
             return;
         };
         {
@@ -215,6 +246,46 @@ impl ChildRunBackend {
         *cell.result.lock().await = Some(result);
     }
 
+    /// Mark a terminal cell as safely mirrored into `TaskManager` (and
+    /// persisted when a `TaskStore` is configured), making it eligible for
+    /// bounded FIFO eviction once the retained terminal count exceeds
+    /// `max_terminal_cells`. Non-terminal or unknown cells are ignored.
+    pub async fn mark_mirrored(&self, child_run_id: &str) {
+        let cell = { self.state.lock().await.cells.get(child_run_id).cloned() };
+        let Some(cell) = cell else {
+            return;
+        };
+        if !cell.status.lock().await.is_terminal() {
+            return;
+        }
+
+        let mut guard = self.state.lock().await;
+        if !guard.cells.contains_key(child_run_id) {
+            return;
+        }
+        if self.max_terminal_cells == 0 {
+            guard.cells.remove(child_run_id);
+            guard
+                .mirrored_terminal_order
+                .retain(|id| id != child_run_id);
+            return;
+        }
+        if !guard
+            .mirrored_terminal_order
+            .iter()
+            .any(|id| id == child_run_id)
+        {
+            guard
+                .mirrored_terminal_order
+                .push_back(child_run_id.to_string());
+        }
+        while guard.mirrored_terminal_order.len() > self.max_terminal_cells {
+            if let Some(oldest_id) = guard.mirrored_terminal_order.pop_front() {
+                guard.cells.remove(&oldest_id);
+            }
+        }
+    }
+
     /// Execution-truth status (bypasses the manager mirror; used by tests and
     /// diagnostics to observe the backend directly).
     pub async fn exec_status(&self, child_run_id: &str) -> Result<TaskStatus> {
@@ -222,6 +293,7 @@ impl ChildRunBackend {
             .state
             .lock()
             .await
+            .cells
             .get(child_run_id)
             .cloned()
             .ok_or_else(|| Error::NotFound(format!("child run {child_run_id}")))?;
@@ -232,7 +304,7 @@ impl ChildRunBackend {
     /// Record the latest child activity (observer-only: unknown cells are
     /// ignored so a late event after `remove` never recreates state).
     pub async fn set_activity(&self, child_run_id: &str, activity: ChildActivity) {
-        if let Some(cell) = self.state.lock().await.get(child_run_id).cloned() {
+        if let Some(cell) = self.state.lock().await.cells.get(child_run_id).cloned() {
             *cell.activity.lock().await = Some(activity);
         }
     }
@@ -240,7 +312,7 @@ impl ChildRunBackend {
     /// Latest activity snapshot for one child Run (`None` = nothing observed
     /// yet or the cell is gone).
     pub async fn activity(&self, child_run_id: &str) -> Option<ChildActivity> {
-        let cell = self.state.lock().await.get(child_run_id).cloned()?;
+        let cell = self.state.lock().await.cells.get(child_run_id).cloned()?;
         let snap = cell.activity.lock().await.clone();
         snap
     }
@@ -249,7 +321,7 @@ impl ChildRunBackend {
     /// specified; cells without an activity snapshot report `None`). Tests
     /// and diagnostics surface for the v1.6 exact-card correlation chain.
     pub async fn live_parent_tool_call_ids(&self) -> Vec<Option<String>> {
-        let cells: Vec<_> = self.state.lock().await.values().cloned().collect();
+        let cells: Vec<_> = self.state.lock().await.cells.values().cloned().collect();
         let mut out = Vec::with_capacity(cells.len());
         for cell in cells {
             let snap = cell.activity.lock().await.clone();
@@ -259,7 +331,7 @@ impl ChildRunBackend {
     }
 
     async fn clear_activity(&self, child_run_id: &str) {
-        if let Some(cell) = self.state.lock().await.get(child_run_id).cloned() {
+        if let Some(cell) = self.state.lock().await.cells.get(child_run_id).cloned() {
             *cell.activity.lock().await = None;
         }
     }
@@ -268,6 +340,7 @@ impl ChildRunBackend {
         self.state
             .lock()
             .await
+            .cells
             .get(&handle.external_id)
             .cloned()
             .ok_or_else(|| Error::NotFound(format!("child run {}", handle.external_id)))
@@ -361,6 +434,10 @@ pub struct DelegationCoordinator {
     /// by the existing decision chain; never loosened by delegation).
     policy: ToolPolicy,
     rule_provider: Option<Arc<dyn RuleProvider>>,
+    /// Optional host permission precheck (e.g. session-scoped allowlist or
+    /// read-only shell precheck). Opt-in (default `None`); runs after the
+    /// hardcoded security veto and before the rule table/bridge in child Runs.
+    permission_precheck: Option<Arc<dyn PermissionPrecheck>>,
     texts: SharedTextPack,
     recorder: Option<Arc<dyn ExecutionRecorder>>,
     /// Host-injected child system prompt template (lives in the host's
@@ -399,6 +476,7 @@ impl DelegationCoordinator {
             child_backend,
             policy: ToolPolicy::default(),
             rule_provider: None,
+            permission_precheck: None,
             texts: Arc::new(astra_permission::texts::TextPack::en()),
             recorder: None,
             prompt_template: String::new(),
@@ -418,6 +496,17 @@ impl DelegationCoordinator {
 
     pub fn with_rule_provider(mut self, rule_provider: Option<Arc<dyn RuleProvider>>) -> Self {
         self.rule_provider = rule_provider;
+        self
+    }
+
+    /// Inherit an explicit host permission precheck (such as a session-scoped
+    /// allowlist) into delegated child Runs. Default is `None`; hardcoded
+    /// security vetoes in `run.rs` still run before any precheck.
+    pub fn with_permission_precheck(
+        mut self,
+        permission_precheck: Option<Arc<dyn PermissionPrecheck>>,
+    ) -> Self {
+        self.permission_precheck = permission_precheck;
         self
     }
 
@@ -521,6 +610,7 @@ impl DelegationCoordinator {
         });
         config.policy = self.policy.clone();
         config.rule_provider = self.rule_provider.clone();
+        config.permission_precheck = self.permission_precheck.clone();
         config.texts = self.texts.clone();
         config.execution_recorder = self.recorder.clone();
         // Child Runs are ephemeral: no long-term memory, no plan, no steering,
@@ -692,53 +782,109 @@ impl DelegationCoordinator {
             });
         }
 
-        let result = run::execute(
-            self.backend.clone(),
-            child_registry,
-            config,
-            ctx.project_root.clone(),
-            Arc::new(ChildPermissionBridge {
-                inner: ctx.bridge.clone(),
-            }),
-            messages,
-            event_tx,
-            child_token,
-        )
-        .await;
-
-        // Single completion path: map the outcome to the terminal phase.
-        // Timeout maps to Cancelled (public state machine never extended);
-        // the reason is preserved in the result text.
-        let (status, task_result) = match result {
-            Ok(messages) => (
-                TaskStatus::Completed,
-                TaskResult::ok(last_assistant_text(&messages).unwrap_or_default()),
-            ),
-            Err(Error::Cancelled) => (
-                TaskStatus::Cancelled,
-                TaskResult::failed("child run cancelled".to_string()),
-            ),
-            Err(Error::RunDeadlineExceeded { max_runtime_secs }) => (
-                TaskStatus::Cancelled,
-                TaskResult::failed(format!("child run timed out after {max_runtime_secs}s")),
-            ),
-            Err(e) => (TaskStatus::Failed, TaskResult::failed(e.to_string())),
+        // Run the child and its terminal close-out (backend.finish + manager.refresh)
+        // inside an owned task so that if the delegating tool future is aborted
+        // (e.g. parent Run cancel or deadline), the child still observes
+        // cancellation, finishes cleanly, mirrors Cancelled into TaskManager,
+        // and releases the delegation slot only after stopping.
+        struct ChildCancelGuard {
+            token: CancellationToken,
+            armed: bool,
+        }
+        impl Drop for ChildCancelGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.token.cancel();
+                }
+            }
+        }
+        let mut cancel_guard = ChildCancelGuard {
+            token: child_token.clone(),
+            armed: true,
         };
-        self.child_backend
-            .finish(&child_run_id, status, task_result.clone())
+        let backend = self.backend.clone();
+        let project_root = ctx.project_root.clone();
+        let bridge = Arc::new(ChildPermissionBridge {
+            inner: ctx.bridge.clone(),
+        });
+        let child_backend = Arc::clone(&self.child_backend);
+        let tasks = Arc::clone(&self.tasks);
+        let child_run_id_task = child_run_id.clone();
+        let view_id = view.id.clone();
+        let child_task = tokio::spawn(async move {
+            let _slot = _slot;
+            let result = run::execute(
+                backend,
+                child_registry,
+                config,
+                project_root,
+                bridge,
+                messages,
+                event_tx,
+                child_token,
+            )
             .await;
 
-        // 把终态镜像回 TaskManager（backend = 真相，manager = 镜像，走标准
-        // refresh 路径）。不镜像的话 manager 里的记录永远停在 Running，
-        // 宿主 agent_tasks_running（只列 running）会一直把它算作运行中，
-        // 前端执行时间胶囊在子任务结束后仍然继续走秒。
-        if let Err(e) = self.tasks.refresh(&view.id).await {
-            tracing::warn!(
-                task = %view.id.0,
-                child_run = %child_run_id,
-                "astra-runtime: failed to mirror delegation terminal phase into TaskManager: {e}"
-            );
-        }
+            // Single completion path: map the outcome to the terminal phase.
+            // Timeout maps to Cancelled (public state machine never extended);
+            // the reason is preserved in the result text.
+            let (status, task_result) = match result {
+                Ok(messages) => (
+                    TaskStatus::Completed,
+                    TaskResult::ok(last_assistant_text(&messages).unwrap_or_default()),
+                ),
+                Err(Error::Cancelled) => (
+                    TaskStatus::Cancelled,
+                    TaskResult::failed("child run cancelled".to_string()),
+                ),
+                Err(Error::RunDeadlineExceeded { max_runtime_secs }) => (
+                    TaskStatus::Cancelled,
+                    TaskResult::failed(format!("child run timed out after {max_runtime_secs}s")),
+                ),
+                Err(e) => (TaskStatus::Failed, TaskResult::failed(e.to_string())),
+            };
+            child_backend
+                .finish(&child_run_id_task, status, task_result.clone())
+                .await;
+
+            // 把终态镜像回 TaskManager（backend = 真相，manager = 镜像，走标准
+            // refresh 路径）。不镜像的话 manager 里的记录永远停在 Running，
+            // 宿主 agent_tasks_running（只列 running）会一直把它算作运行中，
+            // 前端执行时间胶囊在子任务结束后仍然继续走秒。
+            match tasks.refresh(&view_id).await {
+                Ok(_) => {
+                    // Only mark the cell eligible for bounded eviction AFTER
+                    // TaskManager has mirrored the terminal status and cached/
+                    // persisted the result.
+                    child_backend.mark_mirrored(&child_run_id_task).await;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        task = %view_id.0,
+                        child_run = %child_run_id_task,
+                        "astra-runtime: failed to mirror delegation terminal phase into TaskManager: {e}"
+                    );
+                }
+            }
+            (status, task_result)
+        });
+
+        let (status, task_result) = match child_task.await {
+            Ok(pair) => {
+                cancel_guard.armed = false;
+                pair
+            }
+            Err(join_err) => {
+                cancel_guard.armed = false;
+                let err_msg = format!("child run task failed: {join_err}");
+                let task_result = TaskResult::failed(err_msg);
+                self.child_backend
+                    .finish(&child_run_id, TaskStatus::Failed, task_result.clone())
+                    .await;
+                let _ = self.tasks.refresh(&view.id).await;
+                (TaskStatus::Failed, task_result)
+            }
+        };
 
         let (summary, truncated) = truncate_utf8(&task_result.text, self.result_max_bytes);
         let mut summary = summary;
@@ -940,10 +1086,18 @@ impl AgentTool for DelegateTaskTool {
             TaskStatus::Cancelled => "cancelled".to_string(),
             other => format!("{other:?}"),
         };
-        Ok(crate::tool::ToolOutput::from(format!(
+        let message = format!(
             "subtask {} (run {}): {}\n{}",
             outcome.task_id.0, outcome.child_run_id, status, outcome.summary
-        )))
+        );
+        // Two-layer semantics: delegation invocation errors (bad args, missing
+        // run context, permission denied, slot queue timeout/cancel, adoption
+        // failure) return Err → ToolCallFailed + is_error=true. Once a child
+        // Run actually launched and settled to a terminal status (completed /
+        // failed / cancelled), the delegation tool call itself succeeded and
+        // reports the structured child status via Ok(ToolOutput), preventing
+        // models from misreading a failed subtask as a broken tool invocation.
+        Ok(crate::tool::ToolOutput::from(message))
     }
 }
 

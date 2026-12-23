@@ -74,7 +74,7 @@ pub const DEFAULT_TICKET_TTL: Duration = Duration::from_secs(600);
 /// `sed -i`, …), and `generate_image` triggers a paid external generation per
 /// call (one remembered allow would silently bill N images), so both degrade
 /// to a single allow and ask again next time.
-const SESSION_ALLOW_DENIED_TOOLS: &[&str] = &["shell_execute", "generate_image"];
+const SESSION_ALLOW_DENIED_TOOLS: &[&str] = &["shell_execute", "generate_image", "delete_path"];
 
 // ===== Approval vocabulary =====
 
@@ -1768,6 +1768,7 @@ async fn build_session(
                 "undo_edit",
                 "copy_path",
                 "move_path",
+                "delete_path",
                 "create_directory",
             ] {
                 registry.unregister(name);

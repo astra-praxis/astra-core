@@ -2,14 +2,13 @@
 //!
 //! Tool system: `AgentTool` trait, type-erased `ToolRegistry`, runtime
 //! `ToolContext` (permission bridge + cancellation token + project root) and
-//! the built-in tool implementations (filesystem / shell / network / document
+//! the built-in tool implementations (filesystem / shell / network
 //! / skill / ask-user). Tool errors go back to the model as strings so it can
 //! self-recover; the run loop also emits structured failure events.
 
 pub mod ask_tool;
 pub mod change_tracking;
 pub mod diff;
-pub mod doc_tools;
 pub mod file_state;
 pub mod fs_basic;
 pub mod fs_outline;

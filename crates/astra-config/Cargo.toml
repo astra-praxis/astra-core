@@ -15,6 +15,7 @@ astra-mcp.workspace = true
 astra-model.workspace = true
 astra-permission.workspace = true
 astra-store-sqlite.workspace = true
+astra-task.workspace = true
 astra-tools.workspace = true
 async-trait = "0.1"
 base64 = "0.22"

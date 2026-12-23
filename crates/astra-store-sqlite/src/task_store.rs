@@ -12,18 +12,14 @@
 //! is decoupled from thread deletion.
 
 use std::path::Path;
-use std::str::FromStr;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::SqlitePool;
 
 use astra_error::{Error, Result};
 use astra_task::manager::TaskRecord;
-use astra_task::{Task, TaskId, TaskStore};
-
-const MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+use astra_task::{parse_numeric_task_id, RestoreSnapshot, Task, TaskId, TaskStore};
 
 fn storage(e: impl std::fmt::Display) -> Error {
     Error::Storage(e.to_string())
@@ -49,28 +45,15 @@ impl SqliteTaskStore {
     /// Open (and migrate) a database file. Parent directories must exist;
     /// the file is created when missing.
     pub async fn open(path: &Path) -> Result<Self> {
-        let url = format!("sqlite:{}", path.display());
-        let options = SqliteConnectOptions::from_str(&url)
-            .map_err(storage)?
-            .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal);
-        Self::connect_with(options).await
+        let pool = crate::pool::open_file(path).await?;
+        tracing::debug!("sqlite task store ready");
+        Ok(Self { pool })
     }
 
     /// Open an in-memory database (single connection: separate connections
     /// would see separate `:memory:` databases).
     pub async fn open_in_memory() -> Result<Self> {
-        let options = SqliteConnectOptions::from_str("sqlite::memory:").map_err(storage)?;
-        Self::connect_with(options).await
-    }
-
-    async fn connect_with(options: SqliteConnectOptions) -> Result<Self> {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(4)
-            .connect_with(options)
-            .await
-            .map_err(storage)?;
-        MIGRATOR.run(&pool).await.map_err(storage)?;
+        let pool = crate::pool::open_in_memory().await?;
         tracing::debug!("sqlite task store ready");
         Ok(Self { pool })
     }
@@ -152,6 +135,18 @@ impl TaskStore for SqliteTaskStore {
         Ok(())
     }
 
+    async fn get(&self, id: &TaskId) -> Result<Option<TaskRecord>> {
+        let row = sqlx::query_as::<_, Row>(
+            "SELECT id, run_id, source_json, status, handle_json, result_json, created_at, updated_at FROM tasks \
+             WHERE id = ?",
+        )
+        .bind(&id.0)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(storage)?;
+        row.map(row_to_record).transpose()
+    }
+
     async fn load_all(&self) -> Result<Vec<TaskRecord>> {
         let rows = sqlx::query_as::<_, Row>(
             "SELECT id, run_id, source_json, status, handle_json, result_json, created_at, updated_at FROM tasks \
@@ -161,6 +156,60 @@ impl TaskStore for SqliteTaskStore {
         .await
         .map_err(storage)?;
         rows.into_iter().map(row_to_record).collect()
+    }
+
+    async fn load_for_restore(&self, terminal_limit: usize) -> Result<RestoreSnapshot> {
+        // 1. Full numeric ID scan (id column only — avoids reading historical result_json).
+        let ids: Vec<(String,)> = sqlx::query_as("SELECT id FROM tasks")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(storage)?;
+        let mut max_numeric_id: u64 = 0;
+        for (id,) in ids {
+            if let Some(n) = parse_numeric_task_id(&TaskId(id)) {
+                max_numeric_id = max_numeric_id.max(n);
+            }
+        }
+
+        // 2. ALL non-terminal records (never truncated).
+        let non_terminal_rows = sqlx::query_as::<_, Row>(
+            "SELECT id, run_id, source_json, status, handle_json, result_json, created_at, updated_at FROM tasks \
+             WHERE status NOT IN ('\"completed\"', '\"failed\"', '\"cancelled\"', '\"expired\"') \
+             ORDER BY updated_at DESC, id DESC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(storage)?;
+        let non_terminal = non_terminal_rows
+            .into_iter()
+            .map(row_to_record)
+            .collect::<Result<Vec<_>>>()?;
+
+        // 3. Only the newest `terminal_limit` terminal records.
+        let recent_terminal = if terminal_limit == 0 {
+            Vec::new()
+        } else {
+            let terminal_rows = sqlx::query_as::<_, Row>(
+                "SELECT id, run_id, source_json, status, handle_json, result_json, created_at, updated_at FROM tasks \
+                 WHERE status IN ('\"completed\"', '\"failed\"', '\"cancelled\"', '\"expired\"') \
+                 ORDER BY updated_at DESC, id DESC \
+                 LIMIT ?",
+            )
+            .bind(terminal_limit as i64)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(storage)?;
+            terminal_rows
+                .into_iter()
+                .map(row_to_record)
+                .collect::<Result<Vec<_>>>()?
+        };
+
+        Ok(RestoreSnapshot {
+            max_numeric_id,
+            non_terminal,
+            recent_terminal,
+        })
     }
 }
 
@@ -212,6 +261,19 @@ mod tests {
         assert_eq!(loaded[0].task.source, done.task.source);
         assert_eq!(loaded[0].handle, done.handle);
         assert_eq!(loaded[0].result, done.result);
+
+        let by_id = store
+            .get(&TaskId("task_1".into()))
+            .await
+            .expect("get")
+            .expect("present");
+        assert_eq!(by_id.task.status, TaskStatus::Completed);
+        assert_eq!(by_id.result, done.result);
+        assert!(store
+            .get(&TaskId("task_missing".into()))
+            .await
+            .expect("get missing")
+            .is_none());
         store.close().await;
     }
 
@@ -343,5 +405,62 @@ mod tests {
             .await
             .expect("start after restore");
         assert_eq!(next.id.0, "task_3");
+    }
+
+    #[tokio::test]
+    async fn load_for_restore_bounds_terminals_without_missing_old_non_terminals_or_max_id() {
+        let store = SqliteTaskStore::open_in_memory().await.expect("open");
+
+        // An older Running task and an older SubmissionUnknown task.
+        let mut old_running = record("task_1", TaskStatus::Running, None);
+        old_running.task.created_at_ms = 10;
+        old_running.task.updated_at_ms = 10;
+        store.save(&old_running).await.unwrap();
+
+        let mut old_unknown = record("task_2", TaskStatus::SubmissionUnknown, None);
+        old_unknown.handle = None;
+        old_unknown.task.created_at_ms = 20;
+        old_unknown.task.updated_at_ms = 20;
+        store.save(&old_unknown).await.unwrap();
+
+        // 10 newer terminal tasks, plus one very high numeric id.
+        for i in 3..=12u64 {
+            let mut done = record(
+                &format!("task_{i}"),
+                TaskStatus::Completed,
+                Some(TaskResult::ok(format!("res-{i}"))),
+            );
+            done.task.created_at_ms = i * 100;
+            done.task.updated_at_ms = i * 100;
+            store.save(&done).await.unwrap();
+        }
+        let mut oldest_high_id = record(
+            "task_999",
+            TaskStatus::Completed,
+            Some(TaskResult::ok("high-id-old-ts")),
+        );
+        oldest_high_id.task.created_at_ms = 5;
+        oldest_high_id.task.updated_at_ms = 5;
+        store.save(&oldest_high_id).await.unwrap();
+
+        let snap = store.load_for_restore(3).await.expect("load_for_restore");
+        assert_eq!(snap.max_numeric_id, 999, "must scan full ID space");
+        assert_eq!(
+            snap.non_terminal.len(),
+            2,
+            "all older non-terminal tasks must be returned"
+        );
+        assert_eq!(
+            snap.recent_terminal.len(),
+            3,
+            "terminal rows must be bounded by terminal_limit"
+        );
+        let term_ids: Vec<&str> = snap
+            .recent_terminal
+            .iter()
+            .map(|r| r.task.id.0.as_str())
+            .collect();
+        assert_eq!(term_ids, vec!["task_12", "task_11", "task_10"]);
+        store.close().await;
     }
 }

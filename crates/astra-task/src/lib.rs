@@ -33,8 +33,10 @@ pub mod task;
 pub use backend::{CancelOutcome, StartOutcome, TaskBackend};
 pub use generation_backend::{AssetStore, GenerationTaskBackend};
 pub use local_backend::LocalBackend;
-pub use manager::{StartRequest, TaskManager, TaskRecord, TaskView, DEFAULT_MAX_TASKS};
-pub use store::TaskStore;
+pub use manager::{
+    StartRequest, TaskManager, TaskRecord, TaskView, DEFAULT_MAX_TASKS, DEFAULT_MAX_TERMINAL_CACHE,
+};
+pub use store::{parse_numeric_task_id, RestoreSnapshot, TaskStore};
 pub use task::{
     scope_visible, ScopeHandle, Task, TaskHandle, TaskId, TaskResult, TaskSource, TaskStatus,
     MAX_RESULT_BYTES,
