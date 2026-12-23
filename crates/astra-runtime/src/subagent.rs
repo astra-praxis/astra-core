@@ -38,6 +38,12 @@ use tokio_util::sync::CancellationToken;
 
 use crate::execution_record::ExecutionRecorder;
 use crate::run::{self, RunConfig};
+pub use crate::subagent_batch::{
+    BatchDelegationItem, BatchDelegationOutcome, BatchDelegationRequest, BatchTaskOutcome,
+    DelegateBatchTool, TaskGroupItemSnapshot, TaskGroupItemStatus, TaskGroupSnapshot,
+    TaskGroupStatus, DEFAULT_BATCH_SUMMARY_BYTES, DEFAULT_MAX_BATCH_TASKS,
+    DEFAULT_MAX_TERMINAL_GROUPS, DELEGATE_BATCH_TOOL_NAME,
+};
 
 /// TaskBackend kind and TaskSource routing key for delegated child Runs.
 pub const SUBAGENT_BACKEND_KIND: &str = "subagent";
@@ -142,7 +148,7 @@ pub struct ChildActivity {
     pub updated_at_ms: u64,
 }
 
-fn unix_ms() -> u64 {
+pub(crate) fn unix_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -175,6 +181,8 @@ struct ChildRunBackendState {
 pub struct ChildRunBackend {
     state: Mutex<ChildRunBackendState>,
     max_terminal_cells: usize,
+    pub(crate) groups: Mutex<crate::subagent_batch::TaskGroupStoreState>,
+    pub(crate) max_terminal_groups: usize,
 }
 
 impl Default for ChildRunBackend {
@@ -188,6 +196,8 @@ impl ChildRunBackend {
         Self {
             state: Mutex::new(ChildRunBackendState::default()),
             max_terminal_cells: DEFAULT_MAX_TERMINAL_CELLS,
+            groups: Mutex::new(crate::subagent_batch::TaskGroupStoreState::default()),
+            max_terminal_groups: DEFAULT_MAX_TERMINAL_GROUPS,
         }
     }
 
@@ -195,6 +205,13 @@ impl ChildRunBackend {
     /// Active cells and unmirrored terminal cells are never evicted.
     pub fn with_max_terminal_cells(mut self, max_terminal_cells: usize) -> Self {
         self.max_terminal_cells = max_terminal_cells;
+        self
+    }
+
+    /// Bound how many terminal `TaskGroup` snapshots are retained in memory.
+    /// Active (running) groups are never evicted.
+    pub fn with_max_terminal_groups(mut self, max_terminal_groups: usize) -> Self {
+        self.max_terminal_groups = max_terminal_groups;
         self
     }
 
@@ -420,7 +437,7 @@ impl TaskBackend for ChildRunBackend {
 /// run-fact recording to the existing ExecutionRecorder (pass-through only).
 pub struct DelegationCoordinator {
     /// Child Runs are attributed to the parent's session.
-    session_id: String,
+    pub(crate) session_id: String,
     /// Host-injected model. In the desktop host this is the parent Run's
     /// model instance; the injection point itself is the model-selection
     /// extension.
@@ -429,7 +446,7 @@ pub struct DelegationCoordinator {
     /// registry is derived from it.
     registry: ToolRegistry,
     tasks: Arc<TaskManager>,
-    child_backend: Arc<ChildRunBackend>,
+    pub(crate) child_backend: Arc<ChildRunBackend>,
     /// Parent policy snapshot — shared with the child (only ever tightened
     /// by the existing decision chain; never loosened by delegation).
     policy: ToolPolicy,
@@ -447,17 +464,25 @@ pub struct DelegationCoordinator {
     child_timeout: Duration,
     result_max_bytes: usize,
     /// `goal` acceptance bound; defaults to [`MAX_GOAL_BYTES`], host-tunable.
-    goal_max_bytes: usize,
+    pub(crate) goal_max_bytes: usize,
     /// Optional host copy appended to the summary; `{task_id}` is replaced
     /// with the actual id (e.g. "Use task_result {task_id} to retrieve the
     /// full result."). Supplied localized by the host at wiring; None = no
     /// hint line.
     summary_hint: Option<String>,
+    /// Configured per-coordinator concurrency limit (mirrors `delegation_slots`).
+    pub(crate) max_concurrent_delegations: usize,
+    /// Upper bound on tasks accepted in one `delegate_batch` call.
+    pub(crate) max_batch_tasks: usize,
     /// Bounded delegation concurrency (v1.6): at most this many child Runs
     /// execute at once per coordinator scope (one coordinator per parent Run
     /// in the desktop host). Default 1 preserves the v1 single-flight
     /// behavior; the host raises it via [`with_max_concurrent_delegations`].
     delegation_slots: Arc<tokio::sync::Semaphore>,
+    /// Optional host-wide delegation concurrency budget shared across sessions.
+    /// When configured, each delegation acquires a per-coordinator slot first
+    /// and then a global slot (fixed order prevents deadlock across sessions).
+    global_delegation_slots: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 impl DelegationCoordinator {
@@ -485,7 +510,10 @@ impl DelegationCoordinator {
             result_max_bytes: DEFAULT_SUMMARY_BYTES,
             goal_max_bytes: MAX_GOAL_BYTES,
             summary_hint: None,
+            max_concurrent_delegations: 1,
+            max_batch_tasks: DEFAULT_MAX_BATCH_TASKS,
             delegation_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+            global_delegation_slots: None,
         }
     }
 
@@ -556,7 +584,19 @@ impl DelegationCoordinator {
             max_concurrent >= 1,
             "max_concurrent_delegations must be at least 1"
         );
+        self.max_concurrent_delegations = max_concurrent;
         self.delegation_slots = Arc::new(tokio::sync::Semaphore::new(max_concurrent));
+        self
+    }
+
+    /// Set the maximum number of subtasks allowed in a single `delegate_batch`
+    /// call. Default is [`DEFAULT_MAX_BATCH_TASKS`]. Only the host calls this.
+    ///
+    /// # Panics
+    /// Panics when `max_batch_tasks` is 0.
+    pub fn with_max_batch_tasks(mut self, max_batch_tasks: usize) -> Self {
+        assert!(max_batch_tasks >= 1, "max_batch_tasks must be at least 1");
+        self.max_batch_tasks = max_batch_tasks;
         self
     }
 
@@ -564,6 +604,26 @@ impl DelegationCoordinator {
     /// after each terminal path — success, failure, timeout, cancellation).
     pub fn available_delegation_slots(&self) -> usize {
         self.delegation_slots.available_permits()
+    }
+
+    /// Attach a shared host-wide delegation semaphore so multiple sessions
+    /// share one global concurrency budget while still honoring each
+    /// coordinator's per-session cap (`with_max_concurrent_delegations`).
+    /// Only the host calls this, never the model.
+    pub fn with_global_delegation_slots(
+        mut self,
+        slots: Arc<tokio::sync::Semaphore>,
+    ) -> Self {
+        self.global_delegation_slots = Some(slots);
+        self
+    }
+
+    /// Free global delegation slots right now, if a shared global budget is
+    /// configured (diagnostics / tests: leak detection).
+    pub fn available_global_delegation_slots(&self) -> Option<usize> {
+        self.global_delegation_slots
+            .as_ref()
+            .map(|s| s.available_permits())
     }
 
     pub fn with_summary_hint(mut self, hint: impl Into<String>) -> Self {
@@ -576,12 +636,13 @@ impl DelegationCoordinator {
         self.registry.names()
     }
 
-    /// Child registry: parent snapshot minus `delegate_task` — the subset
-    /// relation is a construction property, and removal of the
-    /// delegation tool is the structural recursion guard.
+    /// Child registry: parent snapshot minus `delegate_task` and
+    /// `delegate_batch` — the subset relation is a construction property,
+    /// and removal of both delegation tools is the structural recursion guard.
     pub fn child_registry(&self) -> ToolRegistry {
         let mut child = self.registry.clone();
         child.unregister(DELEGATE_TOOL_NAME);
+        child.unregister(DELEGATE_BATCH_TOOL_NAME);
         child
     }
 
@@ -629,7 +690,7 @@ impl DelegationCoordinator {
         }
     }
 
-    fn validate(&self, request: &DelegationRequest) -> Result<()> {
+    pub(crate) fn validate(&self, request: &DelegationRequest) -> Result<()> {
         if request.goal.trim().is_empty() {
             return Err(Error::Other("delegate_task: goal must not be empty".into()));
         }
@@ -663,14 +724,26 @@ impl DelegationCoordinator {
         ctx: &ToolContext,
         parent_run_id: &str,
     ) -> Result<DelegationOutcome> {
+        self.delegate_internal(request, ctx, parent_run_id, None)
+            .await
+    }
+
+    pub(crate) async fn delegate_internal(
+        &self,
+        request: DelegationRequest,
+        ctx: &ToolContext,
+        parent_run_id: &str,
+        group_item: Option<(String, usize)>,
+    ) -> Result<DelegationOutcome> {
         self.validate(&request)?;
-        // Bounded-concurrency gate (v1.6): queue for a slot instead of
-        // rejecting when the bound is reached. Queue time is charged to the
-        // parent's wall-clock budget (the deadline is absolute, so
-        // `remaining_time` already shrank by the time the slot is granted —
-        // the child config below is built after this point) and a cancelled
-        // parent exits the queue without holding anything.
-        let slot = tokio::select! {
+        // Bounded-concurrency gate (v1.6 + Phase 1D dual-layer budget): queue
+        // for a per-coordinator (session) slot first, then an optional host-
+        // wide global slot. Fixed acquisition order (`session -> global`)
+        // guarantees zero deadlock across sessions and ensures a single session
+        // never holds more global slots than its own cap. Queue time is charged
+        // to the parent's wall-clock budget, and a cancelled or timed-out
+        // parent exits cleanly while releasing any acquired session slot via RAII.
+        let session_slot = tokio::select! {
             biased;
             _ = ctx.cancelled.cancelled() => {
                 return Err(Error::Cancelled);
@@ -687,12 +760,39 @@ impl DelegationCoordinator {
                         .into(),
                 ));
             }
-            slot = self.delegation_slots.clone().acquire_owned() => slot,
+            slot = self.delegation_slots.clone().acquire_owned() => {
+                slot.map_err(|_| Error::Other("delegate_task: delegation semaphore closed".into()))?
+            }
         };
-        // `_slot` lives to the end of this function: every exit path
-        // (success / child failure / timeout / cancellation / validation of
-        // late errors) releases the slot via RAII.
-        let _slot = slot;
+        let global_slot = if let Some(global) = &self.global_delegation_slots {
+            let permit = tokio::select! {
+                biased;
+                _ = ctx.cancelled.cancelled() => {
+                    return Err(Error::Cancelled);
+                }
+                _ = async {
+                    match ctx.remaining_time() {
+                        Some(d) => tokio::time::sleep(d).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    return Err(Error::Other(
+                        "delegate_task: no free global delegation slot before the parent \
+                         run's remaining time elapsed"
+                            .into(),
+                    ));
+                }
+                slot = global.clone().acquire_owned() => {
+                    slot.map_err(|_| Error::Other("delegate_task: global delegation semaphore closed".into()))?
+                }
+            };
+            Some(permit)
+        } else {
+            None
+        };
+        // Both permits live until the spawned child finishes (or an early
+        // adoption error returns), releasing cleanly via RAII on every path.
+        let _slots = (session_slot, global_slot);
 
         let config = self.build_child_config(&request, parent_run_id, ctx.remaining_time());
         let child_run_id = config.run_id.clone();
@@ -724,6 +824,11 @@ impl DelegationCoordinator {
                 return Err(e);
             }
         };
+        if let Some((ref group_id, index)) = group_item {
+            self.child_backend
+                .mark_group_item_running(group_id, index, &view.id.0, &child_run_id)
+                .await;
+        }
 
         let messages = vec![ChatMessage {
             role: Role::User,
@@ -806,13 +911,16 @@ impl DelegationCoordinator {
         let project_root = ctx.project_root.clone();
         let bridge = Arc::new(ChildPermissionBridge {
             inner: ctx.bridge.clone(),
+            parent_run_id: parent_run_id.to_string(),
+            child_run_id: child_run_id.clone(),
+            parent_tool_call_id: ctx.tool_call_id.clone(),
         });
         let child_backend = Arc::clone(&self.child_backend);
         let tasks = Arc::clone(&self.tasks);
         let child_run_id_task = child_run_id.clone();
         let view_id = view.id.clone();
         let child_task = tokio::spawn(async move {
-            let _slot = _slot;
+            let _slots = _slots;
             let result = run::execute(
                 backend,
                 child_registry,
@@ -924,7 +1032,7 @@ fn last_assistant_text(messages: &[ChatMessage]) -> Option<String> {
 
 /// Byte-bounded truncation on a UTF-8 char boundary, with a visible marker —
 /// mirroring `TaskResult`'s discipline (the model sees that output existed).
-fn truncate_utf8(text: &str, max_bytes: usize) -> (String, bool) {
+pub(crate) fn truncate_utf8(text: &str, max_bytes: usize) -> (String, bool) {
     if text.len() <= max_bytes {
         return (text.to_string(), false);
     }
@@ -944,17 +1052,23 @@ fn truncate_utf8(text: &str, max_bytes: usize) -> (String, bool) {
 
 // ===== DelegateTaskTool: the model-facing delegation surface =====
 
-/// Child Runs never own a visible event channel: their RunEvents are folded
-/// into the activity snapshot. A
-/// loop-level Confirm therefore registers with the host hub under its call id
-/// but no card ever reaches the user — the child would hang until the parent
-/// cancels. Blank the call id so the host bridge treats the request like an
-/// in-tool one and emits its own visible envelope with a globally unique
-/// synthetic id; only the returned Decision matters to the run loop.
-/// Authorization scope is untouched: the host's auto-allow and policy logic
-/// run on the same arguments as they would for a parent-run request.
+/// Bridges a delegated child Run's permission requests to the parent's host
+/// bridge while preserving call identity and origin semantics.
+///
+/// - Loop-level confirms from the child carry `PermissionOrigin::ChildRun`
+///   (preserving `tool_call_id` rather than blanking it) so the host bridge
+///   knows to emit a visible prompt *and* still honor inherited Session/Project
+///   grants.
+/// - Mid-execution in-tool confirms (`PermissionOrigin::InTool`, e.g. paid
+///   generation) keep `InTool` intact so they stay `Once`-only and are never
+///   confused with ordinary child tool approvals.
+/// - Parent/child Run and `delegate_task` call correlation are stamped on
+///   every forwarded request.
 struct ChildPermissionBridge {
     inner: Arc<dyn astra_permission::PermissionBridge>,
+    parent_run_id: String,
+    child_run_id: String,
+    parent_tool_call_id: Option<String>,
 }
 
 #[async_trait]
@@ -963,7 +1077,16 @@ impl astra_permission::PermissionBridge for ChildPermissionBridge {
         &self,
         mut req: astra_permission::PermissionRequest,
     ) -> astra_permission::Decision {
-        req.tool_call_id.clear();
+        if req.origin == astra_permission::PermissionOrigin::TopLevelRun {
+            req.origin = astra_permission::PermissionOrigin::ChildRun;
+        }
+        req.correlation
+            .run_id
+            .get_or_insert_with(|| self.child_run_id.clone());
+        req.correlation.parent_run_id = Some(self.parent_run_id.clone());
+        if req.correlation.parent_tool_call_id.is_none() {
+            req.correlation.parent_tool_call_id = self.parent_tool_call_id.clone();
+        }
         self.inner.request(req).await
     }
 }

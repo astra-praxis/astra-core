@@ -1212,11 +1212,10 @@ async fn child_tools_still_go_through_the_permission_pipeline() {
 
 // ===== 子 Run 循环级权限可达性（ChildPermissionBridge）=====
 
-/// Records the tool_call_id seen by the host-side bridge and answers with a
-/// fixed decision: proves loop-level Confirm requests reach the host with a
-/// blanked id (so the host emits a visible card) and the decision flows back.
+/// Records every `PermissionRequest` seen by the host-side bridge and answers
+/// with a fixed decision.
 struct RecordingBridge {
-    seen: Mutex<Vec<String>>,
+    seen: Mutex<Vec<astra_permission::PermissionRequest>>,
     answer: Decision,
 }
 
@@ -1226,16 +1225,16 @@ impl astra_permission::PermissionBridge for RecordingBridge {
         self.seen
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(req.tool_call_id);
+            .push(req);
         self.answer
     }
 }
 
-/// Loop-level Confirm inside the child must arrive at the host bridge with an
-/// empty tool_call_id: the child's PermissionRequested event is swallowed by
-/// design, so only the host's in-tool envelope path can surface a card.
+/// Loop-level Confirm inside the child arrives at the host bridge with
+/// `PermissionOrigin::ChildRun`, preserved `tool_call_id`, and full parent/child
+/// correlation — never masquerading as an `InTool` one-shot prompt.
 #[tokio::test]
-async fn child_loop_level_confirm_reaches_host_bridge_with_blanked_id() {
+async fn child_loop_level_confirm_carries_child_origin_and_correlation() {
     let bridge = Arc::new(RecordingBridge {
         seen: Mutex::new(Vec::new()),
         answer: Decision::Allow,
@@ -1255,8 +1254,8 @@ async fn child_loop_level_confirm_reaches_host_bridge_with_blanked_id() {
         bridge: bridge.clone() as Arc<dyn astra_permission::PermissionBridge>,
         cancelled: parent.clone(),
         deadline: None,
-        run_id: None,
-        tool_call_id: None,
+        run_id: Some("run_parent".into()),
+        tool_call_id: Some("parent_call_1".into()),
     };
     let out = coord
         .delegate(request("用工具"), &ctx, "run_parent")
@@ -1271,19 +1270,114 @@ async fn child_loop_level_confirm_reaches_host_bridge_with_blanked_id() {
         1,
         "allowed Confirm tool executed"
     );
-    let ids = bridge
+    let seen = bridge
         .seen
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     assert_eq!(
-        ids.len(),
+        seen.len(),
         1,
         "exactly one permission request reached the host"
     );
-    assert!(
-        ids[0].is_empty(),
-        "loop-level call id must be blanked for the host's visible-envelope path, got {:?}",
-        ids[0]
+    assert_eq!(seen[0].tool_call_id, "c1");
+    assert_eq!(seen[0].origin, astra_permission::PermissionOrigin::ChildRun);
+    assert!(seen[0].is_child_run());
+    assert!(!seen[0].is_in_tool());
+    assert!(seen[0].needs_bridge_event());
+    assert_eq!(
+        seen[0].correlation.run_id.as_deref(),
+        Some(out.child_run_id.as_str())
+    );
+    assert_eq!(
+        seen[0].correlation.parent_run_id.as_deref(),
+        Some("run_parent")
+    );
+    assert_eq!(
+        seen[0].correlation.parent_tool_call_id.as_deref(),
+        Some("parent_call_1")
+    );
+}
+
+/// Mid-execution `ToolContext::request_permission` inside a child tool must
+/// preserve `PermissionOrigin::InTool` (never downgraded/confused with
+/// `ChildRun`) while still carrying parent/child Run linkage.
+#[tokio::test]
+async fn child_in_tool_confirm_preserves_in_tool_origin_and_correlation() {
+    struct InToolConfirmTool;
+    #[async_trait::async_trait]
+    impl AgentTool for InToolConfirmTool {
+        fn name(&self) -> &str {
+            "paid_gen"
+        }
+        fn description(&self) -> &str {
+            "requests in-tool permission"
+        }
+        fn parameters_schema(&self) -> Value {
+            serde_json::json!({"type": "object"})
+        }
+        fn category(&self) -> astra_tools::ToolCategory {
+            astra_tools::ToolCategory::External
+        }
+        fn risk(&self) -> astra_tools::ToolRisk {
+            astra_tools::ToolRisk::High
+        }
+        async fn call(&self, _args: Value, ctx: &ToolContext) -> Result<ToolOutput> {
+            let d = ctx.request_permission("paid_gen", "charge $0.05".into()).await;
+            Ok(ToolOutput::from(format!("decision={d:?}")))
+        }
+    }
+
+    let bridge = Arc::new(RecordingBridge {
+        seen: Mutex::new(Vec::new()),
+        answer: Decision::Allow,
+    });
+    let backend = Arc::new(MockBackend::new(vec![
+        vec![tool_call_delta("c_paid", "paid_gen")],
+        text_turn("生图完成"),
+    ]));
+    let registry = ToolRegistry::new().register(InToolConfirmTool);
+    let (coord, _tasks) = setup_with(backend, registry, |c| {
+        c.with_policy(ToolPolicy {
+            allowed_readonly: vec!["paid_gen".into()],
+            confirm_tools: vec![],
+        })
+    })
+    .await;
+
+    let parent = CancellationToken::new();
+    let ctx = ToolContext {
+        project_root: None,
+        bridge: bridge.clone() as Arc<dyn astra_permission::PermissionBridge>,
+        cancelled: parent,
+        deadline: None,
+        run_id: Some("run_parent".into()),
+        tool_call_id: Some("parent_call_paid".into()),
+    };
+    let out = coord
+        .delegate(request("生成图片"), &ctx, "run_parent")
+        .await
+        .unwrap();
+    assert!(out.ok);
+
+    let seen = bridge
+        .seen
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].origin, astra_permission::PermissionOrigin::InTool);
+    assert!(seen[0].is_in_tool());
+    assert!(seen[0].needs_bridge_event());
+    assert_eq!(
+        seen[0].correlation.run_id.as_deref(),
+        Some(out.child_run_id.as_str())
+    );
+    assert_eq!(
+        seen[0].correlation.parent_run_id.as_deref(),
+        Some("run_parent")
+    );
+    assert_eq!(
+        seen[0].correlation.parent_tool_call_id.as_deref(),
+        Some("c_paid")
     );
 }
 
@@ -1889,10 +1983,13 @@ async fn child_inherits_session_allow_precheck_within_scope_and_respects_revocat
     );
     let seen2 = bridge2.seen.lock().unwrap();
     assert_eq!(seen2.len(), 1, "out-of-root must reach permission bridge");
-    assert!(
-        seen2[0].is_empty(),
-        "ChildPermissionBridge must still blank tool_call_id"
+    assert_eq!(seen2[0].tool_call_id, "c1");
+    assert_eq!(
+        seen2[0].origin,
+        astra_permission::PermissionOrigin::ChildRun
     );
+    assert!(seen2[0].needs_bridge_event());
+    assert!(!seen2[0].is_in_tool());
 
     // 3) Revoking the session allowlist immediately invalidates inherited
     //    authorization for subsequent child calls.
@@ -2160,4 +2257,1379 @@ async fn child_backend_never_evicts_running_or_unmirrored_terminal_cells_and_kee
     let snap = backend.activity("running-1").await.expect("live activity");
     assert_eq!(snap.status, "executing_tool");
     assert_eq!(snap.last_tool.as_deref(), Some("read_file · lib.rs"));
+}
+
+// ===== Phase 1D：双层并发信号量（单会话上限 + 宿主全局预算） =====
+
+#[tokio::test]
+async fn global_delegation_budget_caps_total_concurrency_across_sessions_and_honors_per_session_cap() {
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+    let entered = Arc::new(AtomicBool::new(false));
+    let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let shared_model: Arc<dyn ModelBackend> = Arc::new(GatedTurnBackend {
+        entered: entered.clone(),
+        in_flight: in_flight.clone(),
+        peak: peak.clone(),
+        release: release_rx,
+    });
+
+    // Global budget = 3 shared across two independent sessions, each with per-session cap = 2.
+    let global_slots = Arc::new(tokio::sync::Semaphore::new(3));
+
+    let child_backend_a = Arc::new(ChildRunBackend::new());
+    let tasks_a = Arc::new(TaskManager::new(16, None).with_backend(child_backend_a.clone()));
+    let coord_a = Arc::new(
+        DelegationCoordinator::new(
+            "sess_a",
+            shared_model.clone(),
+            ToolRegistry::new(),
+            tasks_a,
+            child_backend_a,
+        )
+        .with_max_concurrent_delegations(2)
+        .with_global_delegation_slots(global_slots.clone()),
+    );
+
+    let child_backend_b = Arc::new(ChildRunBackend::new());
+    let tasks_b = Arc::new(TaskManager::new(16, None).with_backend(child_backend_b.clone()));
+    let coord_b = Arc::new(
+        DelegationCoordinator::new(
+            "sess_b",
+            shared_model,
+            ToolRegistry::new(),
+            tasks_b,
+            child_backend_b,
+        )
+        .with_max_concurrent_delegations(2)
+        .with_global_delegation_slots(global_slots.clone()),
+    );
+
+    let parent_a = CancellationToken::new();
+    let parent_b = CancellationToken::new();
+
+    // Launch 2 delegations in session A + 2 in session B (4 total > global cap 3).
+    let mut handles = Vec::new();
+    for i in 0..2 {
+        handles.push(tokio::spawn({
+            let coord = coord_a.clone();
+            let parent = parent_a.clone();
+            async move {
+                coord
+                    .delegate(
+                        request(&format!("sess_a_task_{i}")),
+                        &ctx(&parent, AutoBridge(Decision::Allow)),
+                        "run_a",
+                    )
+                    .await
+            }
+        }));
+        handles.push(tokio::spawn({
+            let coord = coord_b.clone();
+            let parent = parent_b.clone();
+            async move {
+                coord
+                    .delegate(
+                        request(&format!("sess_b_task_{i}")),
+                        &ctx(&parent, AutoBridge(Decision::Allow)),
+                        "run_b",
+                    )
+                    .await
+            }
+        }));
+    }
+
+    wait_entered(&entered).await;
+    for _ in 0..100 {
+        if in_flight.load(Ordering::SeqCst) == 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Give any would-be 4th runner a moment to prove it stays queued on the global semaphore.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        peak.load(Ordering::SeqCst),
+        3,
+        "global budget must cap total in-flight delegations across sessions at 3"
+    );
+    assert_eq!(coord_a.available_global_delegation_slots(), Some(0));
+
+    release_tx.send(true).unwrap();
+    for h in handles {
+        let out = tokio::time::timeout(Duration::from_secs(5), h)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(out.status, TaskStatus::Completed);
+    }
+
+    assert_eq!(coord_a.available_delegation_slots(), 2);
+    assert_eq!(coord_b.available_delegation_slots(), 2);
+    assert_eq!(coord_a.available_global_delegation_slots(), Some(3));
+    assert_eq!(coord_b.available_global_delegation_slots(), Some(3));
+}
+
+#[tokio::test]
+async fn queued_on_global_slot_exits_cleanly_on_cancel_and_deadline_without_leaking_session_slot() {
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+    let entered = Arc::new(AtomicBool::new(false));
+    let shared_model: Arc<dyn ModelBackend> = Arc::new(GatedTurnBackend {
+        entered: entered.clone(),
+        in_flight: Arc::new(0.into()),
+        peak: Arc::new(0.into()),
+        release: release_rx,
+    });
+
+    // Global budget = 1 shared between session A (cap 1) and session B (cap 1).
+    let global_slots = Arc::new(tokio::sync::Semaphore::new(1));
+
+    let cb_a = Arc::new(ChildRunBackend::new());
+    let tasks_a = Arc::new(TaskManager::new(16, None).with_backend(cb_a.clone()));
+    let coord_a = Arc::new(
+        DelegationCoordinator::new("sess_a", shared_model.clone(), ToolRegistry::new(), tasks_a, cb_a)
+            .with_max_concurrent_delegations(1)
+            .with_global_delegation_slots(global_slots.clone()),
+    );
+
+    let cb_b = Arc::new(ChildRunBackend::new());
+    let tasks_b = Arc::new(TaskManager::new(16, None).with_backend(cb_b.clone()));
+    let coord_b = Arc::new(
+        DelegationCoordinator::new("sess_b", shared_model, ToolRegistry::new(), tasks_b.clone(), cb_b)
+            .with_max_concurrent_delegations(1)
+            .with_global_delegation_slots(global_slots.clone()),
+    );
+
+    // Session A acquires both its session slot and the sole global slot.
+    let parent_a = CancellationToken::new();
+    let holder = tokio::spawn({
+        let coord = coord_a.clone();
+        let parent = parent_a.clone();
+        async move {
+            coord
+                .delegate(
+                    request("占住全局槽位"),
+                    &ctx(&parent, AutoBridge(Decision::Allow)),
+                    "run_a",
+                )
+                .await
+        }
+    });
+    wait_entered(&entered).await;
+
+    // 1) Session B acquires its own session slot, then blocks on global_slots.
+    //    Cancelling parent_b must return Cancelled AND release session B's slot.
+    let parent_b_cancel = CancellationToken::new();
+    let waiter_cancel = tokio::spawn({
+        let coord = coord_b.clone();
+        let parent = parent_b_cancel.clone();
+        async move {
+            coord
+                .delegate(
+                    request("全局排队后取消"),
+                    &ctx(&parent, AutoBridge(Decision::Allow)),
+                    "run_b_cancel",
+                )
+                .await
+        }
+    });
+    for _ in 0..100 {
+        if coord_b.available_delegation_slots() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        coord_b.available_delegation_slots(),
+        0,
+        "session B should hold its session slot while waiting for global slot"
+    );
+    parent_b_cancel.cancel();
+    let err_cancel = tokio::time::timeout(Duration::from_secs(5), waiter_cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(err_cancel, Err(Error::Cancelled)));
+    assert_eq!(
+        coord_b.available_delegation_slots(),
+        1,
+        "session B slot must be released immediately on global-wait cancel"
+    );
+
+    // 2) Session B queues on global_slots with a short parent deadline:
+    //    deadline fires -> returns global-slot timeout error AND releases session B's slot.
+    let parent_b_deadline = CancellationToken::new();
+    let mut deadline_ctx = ctx(&parent_b_deadline, AutoBridge(Decision::Allow));
+    deadline_ctx.deadline = Some(tokio::time::Instant::now() + Duration::from_millis(150));
+    let err_deadline = coord_b
+        .delegate(request("全局排队后超时"), &deadline_ctx, "run_b_deadline")
+        .await;
+    assert!(
+        matches!(&err_deadline, Err(Error::Other(msg)) if msg.contains("no free global delegation slot")),
+        "expected global slot timeout error, got {err_deadline:?}"
+    );
+    assert_eq!(
+        coord_b.available_delegation_slots(),
+        1,
+        "session B slot must be released immediately on global-wait deadline"
+    );
+    assert!(
+        tasks_b.list().await.is_empty(),
+        "failed global-slot waits must leave zero task records"
+    );
+
+    // Release session A: both session and global slots return to full capacity.
+    release_tx.send(true).unwrap();
+    let out_a = tokio::time::timeout(Duration::from_secs(5), holder)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(out_a.status, TaskStatus::Completed);
+    assert_eq!(coord_a.available_delegation_slots(), 1);
+    assert_eq!(coord_a.available_global_delegation_slots(), Some(1));
+}
+
+#[tokio::test]
+async fn dual_layer_permits_released_on_every_terminal_path() {
+    let global_slots = Arc::new(tokio::sync::Semaphore::new(2));
+
+    // Success.
+    let (coord, _tasks) = setup_with(
+        Arc::new(MockBackend::new(vec![text_turn("成功")])),
+        ToolRegistry::new(),
+        |c| c.with_global_delegation_slots(global_slots.clone()),
+    )
+    .await;
+    let parent = CancellationToken::new();
+    let out = coord
+        .delegate(
+            request("成功路径"),
+            &ctx(&parent, AutoBridge(Decision::Allow)),
+            "run_parent",
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.status, TaskStatus::Completed);
+    assert_eq!(coord.available_delegation_slots(), 1);
+    assert_eq!(coord.available_global_delegation_slots(), Some(2));
+
+    // Failure.
+    let (coord, _tasks) = setup_with(Arc::new(FailingBackend), ToolRegistry::new(), |c| {
+        c.with_global_delegation_slots(global_slots.clone())
+    })
+    .await;
+    let out = coord
+        .delegate(
+            request("失败路径"),
+            &ctx(&parent, AutoBridge(Decision::Allow)),
+            "run_parent",
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.status, TaskStatus::Failed);
+    assert_eq!(coord.available_delegation_slots(), 1);
+    assert_eq!(coord.available_global_delegation_slots(), Some(2));
+
+    // Timeout.
+    let entered = Arc::new(AtomicBool::new(false));
+    let (coord, _tasks) = setup_with(
+        Arc::new(GatedHangBackend::new(entered.clone())),
+        ToolRegistry::new(),
+        |c| {
+            c.with_limits(30, Duration::from_millis(120), 16 * 1024)
+                .with_global_delegation_slots(global_slots.clone())
+        },
+    )
+    .await;
+    let out = coord
+        .delegate(
+            request("超时路径"),
+            &ctx(&parent, AutoBridge(Decision::Allow)),
+            "run_parent",
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.status, TaskStatus::Cancelled);
+    assert_eq!(coord.available_delegation_slots(), 1);
+    assert_eq!(coord.available_global_delegation_slots(), Some(2));
+
+    // Cancellation.
+    let entered = Arc::new(AtomicBool::new(false));
+    let (coord, _tasks) = setup_with(
+        Arc::new(GatedHangBackend::new(entered.clone())),
+        ToolRegistry::new(),
+        |c| c.with_global_delegation_slots(global_slots.clone()),
+    )
+    .await;
+    let cancel_token = CancellationToken::new();
+    let handle = tokio::spawn({
+        let coord = coord.clone();
+        let token = cancel_token.clone();
+        async move {
+            coord
+                .delegate(
+                    request("取消路径"),
+                    &ctx(&token, AutoBridge(Decision::Allow)),
+                    "run_parent",
+                )
+                .await
+        }
+    });
+    wait_entered(&entered).await;
+    cancel_token.cancel();
+    let out = tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(out.status, TaskStatus::Cancelled);
+    assert_eq!(coord.available_delegation_slots(), 1);
+    assert_eq!(coord.available_global_delegation_slots(), Some(2));
+}
+
+// ===== Phase 2：并行任务协调（delegate_batch + 完成即补位 + TaskGroup 快照）=====
+
+fn batch_item(label: Option<&str>, goal: &str) -> crate::subagent::BatchDelegationItem {
+    crate::subagent::BatchDelegationItem {
+        id: None,
+        label: label.map(str::to_string),
+        request: request(goal),
+        depends_on: Vec::new(),
+        allow_partial_deps: false,
+    }
+}
+
+/// Routes each child Run based on its user goal text so batch tests can mix
+/// slow/gated, fast, and failing subtasks deterministically.
+struct GoalRoutedBackend {
+    in_flight: Arc<std::sync::atomic::AtomicUsize>,
+    peak: Arc<std::sync::atomic::AtomicUsize>,
+    slow_entered: Arc<AtomicBool>,
+    slow_release: tokio::sync::watch::Receiver<bool>,
+    fast_completed: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl ModelBackend for GoalRoutedBackend {
+    async fn stream_completion(&self, req: ModelRequest) -> Result<DeltaStream> {
+        let goal = req
+            .messages
+            .iter()
+            .find_map(|m| {
+                m.content.iter().find_map(|c| match c {
+                    astra_model::MessageContent::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+            })
+            .unwrap_or("")
+            .to_string();
+
+        let n = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak.fetch_max(n, Ordering::SeqCst);
+
+        if goal.contains("[HANG]") {
+            self.slow_entered.store(true, Ordering::SeqCst);
+            // Keep in_flight decremented via Drop guard when cancelled.
+            struct InFlightDrop(Arc<std::sync::atomic::AtomicUsize>);
+            impl Drop for InFlightDrop {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            let guard = InFlightDrop(self.in_flight.clone());
+            return Ok(Box::pin(futures::stream::unfold(guard, |g| async move {
+                std::future::pending::<()>().await;
+                Some((Ok(Delta::Text { text: String::new() }), g))
+            })));
+        }
+
+        if goal.contains("[SLOW]") {
+            self.slow_entered.store(true, Ordering::SeqCst);
+            let _ = self.slow_release.clone().wait_for(|open| *open).await;
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            return Ok(Box::pin(futures::stream::iter(
+                text_turn(&format!("完成:{goal}")).into_iter().map(Ok),
+            )));
+        }
+
+        if goal.contains("[FAIL]") {
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            return Err(Error::Model(format!("上游错误:{goal}")));
+        }
+
+        // Fast subtask: completes immediately and increments fast_completed.
+        self.fast_completed.fetch_add(1, Ordering::SeqCst);
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        Ok(Box::pin(futures::stream::iter(
+            text_turn(&format!("完成:{goal}")).into_iter().map(Ok),
+        )))
+    }
+}
+
+#[tokio::test]
+async fn batch_bounded_concurrency_and_immediate_slot_refill_with_live_task_group() {
+    use crate::subagent::{BatchDelegationRequest, TaskGroupItemStatus, TaskGroupStatus};
+
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+    let slow_entered = Arc::new(AtomicBool::new(false));
+    let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fast_completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    let model: Arc<dyn ModelBackend> = Arc::new(GoalRoutedBackend {
+        in_flight: in_flight.clone(),
+        peak: peak.clone(),
+        slow_entered: slow_entered.clone(),
+        slow_release: release_rx,
+        fast_completed: fast_completed.clone(),
+    });
+    let (coord, tasks, child_backend) =
+        setup_with_full(model, ToolRegistry::new(), |c| c.with_max_concurrent_delegations(2)).await;
+
+    let parent = CancellationToken::new();
+    let req = BatchDelegationRequest {
+        goal: Some("并行分析 5 个模块".into()),
+        tasks: vec![
+            batch_item(Some("慢模块"), "[SLOW] module-0"),
+            batch_item(Some("快模块 1"), "module-1"),
+            batch_item(Some("快模块 2"), "module-2"),
+            batch_item(Some("快模块 3"), "module-3"),
+            batch_item(Some("快模块 4"), "module-4"),
+        ],
+        max_concurrency: Some(2),
+        fail_fast: false,
+    };
+
+    let handle = tokio::spawn({
+        let coord = coord.clone();
+        let parent = parent.clone();
+        async move {
+            coord
+                .delegate_batch(req, &ctx(&parent, AutoBridge(Decision::Allow)), "run_parent")
+                .await
+        }
+    });
+
+    // While task 0 ([SLOW]) holds slot 1, all 4 fast tasks MUST refill slot 2
+    // immediately and complete before [SLOW] is ever released ("完成即补位").
+    wait_entered(&slow_entered).await;
+    for _ in 0..200 {
+        if fast_completed.load(Ordering::SeqCst) == 4 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        fast_completed.load(Ordering::SeqCst),
+        4,
+        "all 4 fast tasks must refill slot 2 and finish while slow task 0 is still running"
+    );
+    assert!(
+        peak.load(Ordering::SeqCst) <= 2,
+        "peak concurrency must never exceed max_concurrency=2, got {}",
+        peak.load(Ordering::SeqCst)
+    );
+
+    // Live TaskGroup snapshot mid-flight: 4 completed, 1 running, 0 queued.
+    let groups = child_backend.task_groups(Some("sess_test")).await;
+    assert_eq!(groups.len(), 1);
+    let live = &groups[0];
+    assert_eq!(live.goal, "并行分析 5 个模块");
+    assert_eq!(live.status, TaskGroupStatus::Running);
+    assert_eq!(live.total, 5);
+    assert_eq!(live.running, 1);
+    assert_eq!(live.items[0].status, TaskGroupItemStatus::Running);
+    assert_eq!(live.items[0].label, "慢模块");
+
+    // Release slow task 0 and verify terminal outcome & snapshot.
+    release_tx.send(true).unwrap();
+    let out = tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(out.status, TaskGroupStatus::Completed);
+    assert_eq!(out.total, 5);
+    assert_eq!(out.completed, 5);
+    assert_eq!(out.failed, 0);
+    assert_eq!(out.cancelled, 0);
+    // Original submission order preserved.
+    assert_eq!(out.items[0].label, "慢模块");
+    assert!(out.items[0].summary.contains("[SLOW] module-0"));
+    for i in 1..5 {
+        assert_eq!(out.items[i].index, i);
+        assert!(out.items[i].ok);
+        assert!(out.items[i].summary.contains(&format!("module-{i}")));
+    }
+
+    // Terminal TaskGroup snapshot reflects 5/5 completed.
+    let term = child_backend.task_group(&out.group_id).await.unwrap();
+    assert_eq!(term.status, TaskGroupStatus::Completed);
+    assert_eq!(term.completed, 5);
+    assert_eq!(term.running, 0);
+    assert_eq!(term.queued, 0);
+    assert_eq!(tasks.list().await.len(), 5);
+    assert_eq!(coord.available_delegation_slots(), 2, "all slots released");
+}
+
+#[tokio::test]
+async fn batch_partial_failure_tolerant_by_default_preserves_order_and_siblings() {
+    use crate::subagent::{BatchDelegationRequest, TaskGroupStatus};
+
+    let (_release_tx, release_rx) = tokio::sync::watch::channel(true);
+    let model: Arc<dyn ModelBackend> = Arc::new(GoalRoutedBackend {
+        in_flight: Arc::new(0.into()),
+        peak: Arc::new(0.into()),
+        slow_entered: Arc::new(AtomicBool::new(false)),
+        slow_release: release_rx,
+        fast_completed: Arc::new(0.into()),
+    });
+    let (coord, _tasks, child_backend) =
+        setup_with_full(model, ToolRegistry::new(), |c| c.with_max_concurrent_delegations(2)).await;
+
+    let parent = CancellationToken::new();
+    let out = coord
+        .delegate_batch(
+            BatchDelegationRequest {
+                goal: Some("部分失败容错测试".into()),
+                tasks: vec![
+                    batch_item(Some("子任务 0"), "ok-0"),
+                    batch_item(Some("故障子任务"), "[FAIL] bad-1"),
+                    batch_item(Some("子任务 2"), "ok-2"),
+                    batch_item(Some("子任务 3"), "ok-3"),
+                ],
+                max_concurrency: Some(2),
+                fail_fast: false,
+            },
+            &ctx(&parent, AutoBridge(Decision::Allow)),
+            "run_parent",
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(out.status, TaskGroupStatus::PartialFailed);
+    assert_eq!(out.completed, 3);
+    assert_eq!(out.failed, 1);
+    assert_eq!(out.cancelled, 0);
+    assert!(out.items[0].ok);
+    assert!(!out.items[1].ok);
+    assert_eq!(out.items[1].status, TaskStatus::Failed);
+    assert!(out.items[1].summary.contains("上游错误"));
+    assert!(out.items[2].ok);
+    assert!(out.items[3].ok);
+
+    let snap = child_backend.task_group(&out.group_id).await.unwrap();
+    assert_eq!(snap.status, TaskGroupStatus::PartialFailed);
+    assert_eq!(snap.completed, 3);
+    assert_eq!(snap.failed, 1);
+    assert_eq!(coord.available_delegation_slots(), 2);
+}
+
+#[tokio::test]
+async fn batch_fail_fast_cancels_running_and_queued_without_cancelling_parent() {
+    use crate::subagent::BatchDelegationRequest;
+
+    let (_release_tx, release_rx) = tokio::sync::watch::channel(false);
+    let model: Arc<dyn ModelBackend> = Arc::new(GoalRoutedBackend {
+        in_flight: Arc::new(0.into()),
+        peak: Arc::new(0.into()),
+        slow_entered: Arc::new(AtomicBool::new(false)),
+        slow_release: release_rx,
+        fast_completed: Arc::new(0.into()),
+    });
+    let (coord, _tasks, _child_backend) =
+        setup_with_full(model, ToolRegistry::new(), |c| c.with_max_concurrent_delegations(2)).await;
+
+    let parent = CancellationToken::new();
+    let out = tokio::time::timeout(
+        Duration::from_secs(5),
+        coord.delegate_batch(
+            BatchDelegationRequest {
+                goal: Some("fail_fast 测试".into()),
+                tasks: vec![
+                    batch_item(Some("立即失败"), "[FAIL] fail-0"),
+                    batch_item(Some("挂起任务"), "[HANG] hang-1"),
+                    batch_item(Some("排队任务 2"), "queued-2"),
+                    batch_item(Some("排队任务 3"), "queued-3"),
+                ],
+                max_concurrency: Some(2),
+                fail_fast: true,
+            },
+            &ctx(&parent, AutoBridge(Decision::Allow)),
+            "run_parent",
+        ),
+    )
+    .await
+    .expect("fail_fast must not hang on [HANG] sibling")
+    .unwrap();
+
+    assert!(!parent.is_cancelled(), "fail_fast must NOT cancel parent Run");
+    assert_eq!(out.items[0].status, TaskStatus::Failed);
+    assert_eq!(out.items[1].status, TaskStatus::Cancelled);
+    assert_eq!(out.items[2].status, TaskStatus::Cancelled);
+    assert_eq!(out.items[3].status, TaskStatus::Cancelled);
+    assert_eq!(out.failed, 1);
+    assert_eq!(out.cancelled, 3);
+    assert_eq!(coord.available_delegation_slots(), 2, "zero slot leak");
+}
+
+#[tokio::test]
+async fn batch_parent_cancellation_unwinds_running_and_queued_with_zero_slot_leak() {
+    use crate::subagent::{BatchDelegationRequest, TaskGroupStatus};
+
+    let (_release_tx, release_rx) = tokio::sync::watch::channel(false);
+    let entered = Arc::new(AtomicBool::new(false));
+    let global_slots = Arc::new(tokio::sync::Semaphore::new(4));
+    let model: Arc<dyn ModelBackend> = Arc::new(GoalRoutedBackend {
+        in_flight: Arc::new(0.into()),
+        peak: Arc::new(0.into()),
+        slow_entered: entered.clone(),
+        slow_release: release_rx,
+        fast_completed: Arc::new(0.into()),
+    });
+    let (coord, _tasks, _child_backend) = setup_with_full(model, ToolRegistry::new(), |c| {
+        c.with_max_concurrent_delegations(2)
+            .with_global_delegation_slots(global_slots.clone())
+    })
+    .await;
+
+    let parent = CancellationToken::new();
+    let handle = tokio::spawn({
+        let coord = coord.clone();
+        let parent = parent.clone();
+        async move {
+            coord
+                .delegate_batch(
+                    BatchDelegationRequest {
+                        goal: Some("父取消测试".into()),
+                        tasks: vec![
+                            batch_item(None, "[HANG] h0"),
+                            batch_item(None, "[HANG] h1"),
+                            batch_item(None, "[HANG] h2"),
+                            batch_item(None, "[HANG] h3"),
+                        ],
+                        max_concurrency: Some(2),
+                        fail_fast: false,
+                    },
+                    &ctx(&parent, AutoBridge(Decision::Allow)),
+                    "run_parent",
+                )
+                .await
+        }
+    });
+
+    wait_entered(&entered).await;
+    parent.cancel();
+
+    let out = tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("batch must unwind cleanly on parent cancel")
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(out.status, TaskGroupStatus::Cancelled);
+    assert_eq!(out.cancelled, 4);
+    assert_eq!(coord.available_delegation_slots(), 2);
+    assert_eq!(coord.available_global_delegation_slots(), Some(4));
+}
+
+#[tokio::test]
+async fn batch_validation_zero_residue_and_child_registry_strips_delegate_batch() {
+    use crate::subagent::{BatchDelegationRequest, DelegateBatchTool, DELEGATE_BATCH_TOOL_NAME};
+
+    let (coord, tasks, child_backend) = setup_with_full(
+        Arc::new(MockBackend::new(vec![text_turn("x")])),
+        ToolRegistry::new(),
+        |c| c.with_max_batch_tasks(2),
+    )
+    .await;
+
+    let parent = CancellationToken::new();
+    // 1) Empty batch rejected.
+    assert!(coord
+        .delegate_batch(
+            BatchDelegationRequest {
+                goal: None,
+                tasks: vec![],
+                max_concurrency: None,
+                fail_fast: false,
+            },
+            &ctx(&parent, AutoBridge(Decision::Allow)),
+            "run_parent",
+        )
+        .await
+        .is_err());
+
+    // 2) Batch exceeding max_batch_tasks rejected.
+    assert!(coord
+        .delegate_batch(
+            BatchDelegationRequest {
+                goal: None,
+                tasks: vec![
+                    batch_item(None, "a"),
+                    batch_item(None, "b"),
+                    batch_item(None, "c"),
+                ],
+                max_concurrency: None,
+                fail_fast: false,
+            },
+            &ctx(&parent, AutoBridge(Decision::Allow)),
+            "run_parent",
+        )
+        .await
+        .is_err());
+
+    // 3) One invalid item rejects the whole batch with zero residue.
+    assert!(coord
+        .delegate_batch(
+            BatchDelegationRequest {
+                goal: None,
+                tasks: vec![batch_item(None, "valid"), batch_item(None, "   ")],
+                max_concurrency: None,
+                fail_fast: false,
+            },
+            &ctx(&parent, AutoBridge(Decision::Allow)),
+            "run_parent",
+        )
+        .await
+        .is_err());
+
+    assert!(tasks.list().await.is_empty(), "zero task records on invalid batch");
+    assert!(
+        child_backend.task_groups(None).await.is_empty(),
+        "zero task groups on invalid batch"
+    );
+
+    // 4) Structural recursion guard: child_registry strips BOTH delegate_task and delegate_batch.
+    let reg_with_both = ToolRegistry::new()
+        .register(StubDelegateTool)
+        .register(DelegateBatchTool::new(coord.clone()))
+        .register(EchoTool::ok("echo", "ok", Arc::new(Mutex::new(Vec::new()))));
+    let (coord2, _tasks2) = setup(
+        Arc::new(MockBackend::new(vec![text_turn("ok")])),
+        reg_with_both,
+    )
+    .await;
+    let child_names = coord2.child_registry().names();
+    assert!(!child_names.iter().any(|n| n == DELEGATE_TOOL_NAME));
+    assert!(!child_names.iter().any(|n| n == DELEGATE_BATCH_TOOL_NAME));
+    assert!(child_names.iter().any(|n| n == "echo"));
+}
+
+#[tokio::test]
+async fn delegate_batch_tool_end_to_end_formats_summary_and_keeps_full_task_results() {
+    use crate::subagent::DelegateBatchTool;
+
+    let (_release_tx, release_rx) = tokio::sync::watch::channel(true);
+    let model: Arc<dyn ModelBackend> = Arc::new(GoalRoutedBackend {
+        in_flight: Arc::new(0.into()),
+        peak: Arc::new(0.into()),
+        slow_entered: Arc::new(AtomicBool::new(false)),
+        slow_release: release_rx,
+        fast_completed: Arc::new(0.into()),
+    });
+    let (coord, tasks, _child_backend) =
+        setup_with_full(model, ToolRegistry::new(), |c| c.with_max_concurrent_delegations(2)).await;
+    let tool = DelegateBatchTool::new(coord);
+
+    let parent = CancellationToken::new();
+    let mut call_ctx = ctx(&parent, AutoBridge(Decision::Allow));
+    call_ctx.run_id = Some("run_batch_tool".into());
+
+    let output = tool
+        .call(
+            serde_json::json!({
+                "goal": "调研两个框架",
+                "max_concurrency": 2,
+                "tasks": [
+                    { "label": "框架 A", "goal": "分析框架 A" },
+                    { "label": "框架 B", "goal": "分析框架 B" }
+                ]
+            }),
+            &call_ctx,
+        )
+        .await
+        .unwrap();
+
+    assert!(output.content.contains("batch grp_"));
+    assert!(output.content.contains("2/2 completed"));
+    assert!(output.content.contains("框架 A"));
+    assert!(output.content.contains("框架 B"));
+    assert!(output.content.contains("完成:分析框架 A"));
+    assert!(output.content.contains("完成:分析框架 B"));
+    assert_eq!(tasks.list().await.len(), 2);
+}
+
+// ===== Phase 3：依赖任务协调（顺序执行、部分依赖、任务汇合、上游证据透传）=====
+
+/// Records every child Run's received user goal in execution order so Phase 3
+/// tests can verify exact dependency ordering and `[Upstream Results]` injection.
+struct RecordingDependencyBackend {
+    seen_goals: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait::async_trait]
+impl ModelBackend for RecordingDependencyBackend {
+    async fn stream_completion(&self, req: ModelRequest) -> Result<DeltaStream> {
+        let goal = req
+            .messages
+            .iter()
+            .find_map(|m| {
+                m.content.iter().find_map(|c| match c {
+                    astra_model::MessageContent::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+            })
+            .unwrap_or("")
+            .to_string();
+
+        self.seen_goals.lock().unwrap().push(goal.clone());
+
+        if goal.contains("[FAIL]") && !goal.contains("[Upstream Results]") {
+            return Err(Error::Model("审计失败: 权限不足".into()));
+        }
+        if goal.contains("[BIG_OUTPUT]") && !goal.contains("[Upstream Results]") {
+            return Ok(Box::pin(futures::stream::iter(
+                text_turn(&"冗".repeat(1000)).into_iter().map(Ok),
+            )));
+        }
+
+        // Produce a concise, recognizable finding based on the task goal.
+        let reply = if goal.contains("[Task Goal]") {
+            let tail = goal.split("[Task Goal]").nth(1).unwrap_or("").trim();
+            format!("综合结论:{tail}")
+        } else {
+            format!("审计发现:{goal}")
+        };
+        Ok(Box::pin(futures::stream::iter(
+            text_turn(&reply).into_iter().map(Ok),
+        )))
+    }
+}
+
+#[tokio::test]
+async fn batch_dependency_fan_in_scenario_b_injects_upstream_evidence_and_preserves_order() {
+    use crate::subagent::{BatchDelegationItem, BatchDelegationRequest, TaskGroupStatus};
+
+    let seen_goals = Arc::new(Mutex::new(Vec::new()));
+    let model: Arc<dyn ModelBackend> = Arc::new(RecordingDependencyBackend {
+        seen_goals: Arc::clone(&seen_goals),
+    });
+    let (coord, tasks, child_backend) =
+        setup_with_full(model, ToolRegistry::new(), |c| c.with_max_concurrent_delegations(3)).await;
+
+    let parent = CancellationToken::new();
+    let out = coord
+        .delegate_batch(
+            BatchDelegationRequest {
+                goal: Some("场景 B：三模块并行审计后汇合制定统一优化方案".into()),
+                tasks: vec![
+                    BatchDelegationItem {
+                        id: Some("runtime".into()),
+                        label: Some("Runtime 审计".into()),
+                        request: request("审计 Runtime 生命周期"),
+                        depends_on: vec![],
+                        allow_partial_deps: false,
+                    },
+                    BatchDelegationItem {
+                        id: Some("memory".into()),
+                        label: Some("Memory 审计".into()),
+                        request: request("审计 Memory 召回机制"),
+                        depends_on: vec![],
+                        allow_partial_deps: false,
+                    },
+                    BatchDelegationItem {
+                        id: Some("storage".into()),
+                        label: Some("Storage 审计".into()),
+                        request: request("审计 Storage 持久化"),
+                        depends_on: vec![],
+                        allow_partial_deps: false,
+                    },
+                    BatchDelegationItem {
+                        id: Some("plan".into()),
+                        label: Some("统一优化方案".into()),
+                        request: request("基于三项审计结果制定统一优化方案"),
+                        depends_on: vec!["runtime".into(), "memory".into(), "storage".into()],
+                        allow_partial_deps: false,
+                    },
+                ],
+                max_concurrency: Some(3),
+                fail_fast: false,
+            },
+            &ctx(&parent, AutoBridge(Decision::Allow)),
+            "run_parent",
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(out.status, TaskGroupStatus::Completed);
+    assert_eq!(out.completed, 4);
+    assert_eq!(out.failed, 0);
+    assert_eq!(out.cancelled, 0);
+    assert_eq!(tasks.list().await.len(), 4);
+
+    // `plan` MUST have executed strictly LAST (after all 3 upstream audits).
+    let recorded = seen_goals.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 4);
+    let plan_prompt = recorded.last().expect("plan prompt");
+    assert!(
+        plan_prompt.contains("[Upstream Results]"),
+        "downstream task must receive [Upstream Results], got: {plan_prompt}"
+    );
+    assert!(plan_prompt.contains("id=runtime, status=completed"));
+    assert!(plan_prompt.contains("id=memory, status=completed"));
+    assert!(plan_prompt.contains("id=storage, status=completed"));
+    assert!(plan_prompt.contains("审计发现:审计 Runtime 生命周期"));
+    assert!(plan_prompt.contains("审计发现:审计 Memory 召回机制"));
+    assert!(plan_prompt.contains("审计发现:审计 Storage 持久化"));
+    assert!(plan_prompt.contains("基于三项审计结果制定统一优化方案"));
+    // Each upstream task_id is cited in the downstream prompt so the child can
+    // fetch full details via `task_result`.
+    for i in 0..3 {
+        let tid = out.items[i].task_id.as_ref().unwrap();
+        assert!(
+            plan_prompt.contains(&format!("task_id={}", tid.0)),
+            "upstream task_id {} missing from downstream prompt",
+            tid.0
+        );
+    }
+
+    // TaskGroupSnapshot records `id` and `depends_on` for UI/diagnostics.
+    let snap = child_backend.task_group(&out.group_id).await.unwrap();
+    assert_eq!(snap.items[3].id, "plan");
+    assert_eq!(
+        snap.items[3].depends_on,
+        vec!["runtime".to_string(), "memory".to_string(), "storage".to_string()]
+    );
+    assert_eq!(coord.available_delegation_slots(), 3, "zero slot leak");
+}
+
+#[tokio::test]
+async fn batch_dependency_sequential_chain_passes_results_step_by_step() {
+    use crate::subagent::{BatchDelegationItem, BatchDelegationRequest, TaskGroupStatus};
+
+    let seen_goals = Arc::new(Mutex::new(Vec::new()));
+    let model: Arc<dyn ModelBackend> = Arc::new(RecordingDependencyBackend {
+        seen_goals: Arc::clone(&seen_goals),
+    });
+    let (coord, _tasks, _child_backend) =
+        setup_with_full(model, ToolRegistry::new(), |c| c.with_max_concurrent_delegations(3)).await;
+
+    let parent = CancellationToken::new();
+    let out = coord
+        .delegate_batch(
+            BatchDelegationRequest {
+                goal: Some("顺序流水线 A -> B -> C".into()),
+                tasks: vec![
+                    BatchDelegationItem {
+                        id: Some("step_a".into()),
+                        label: Some("步骤 A".into()),
+                        request: request("提取原始数据"),
+                        depends_on: vec![],
+                        allow_partial_deps: false,
+                    },
+                    BatchDelegationItem {
+                        id: Some("step_b".into()),
+                        label: Some("步骤 B".into()),
+                        request: request("清洗数据"),
+                        depends_on: vec!["step_a".into()],
+                        allow_partial_deps: false,
+                    },
+                    BatchDelegationItem {
+                        id: Some("step_c".into()),
+                        label: Some("步骤 C".into()),
+                        request: request("输出报告"),
+                        depends_on: vec!["step_b".into()],
+                        allow_partial_deps: false,
+                    },
+                ],
+                max_concurrency: Some(3),
+                fail_fast: false,
+            },
+            &ctx(&parent, AutoBridge(Decision::Allow)),
+            "run_parent",
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(out.status, TaskGroupStatus::Completed);
+    let recorded = seen_goals.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 3);
+    assert_eq!(recorded[0], "提取原始数据");
+    assert!(recorded[1].contains("id=step_a") && recorded[1].contains("清洗数据"));
+    assert!(recorded[2].contains("id=step_b") && recorded[2].contains("输出报告"));
+}
+
+#[tokio::test]
+async fn batch_dependency_upstream_failure_skips_downstream_by_default_and_cascades() {
+    use crate::subagent::{BatchDelegationItem, BatchDelegationRequest, TaskGroupStatus};
+
+    let seen_goals = Arc::new(Mutex::new(Vec::new()));
+    let model: Arc<dyn ModelBackend> = Arc::new(RecordingDependencyBackend {
+        seen_goals: Arc::clone(&seen_goals),
+    });
+    let (coord, tasks, _child_backend) =
+        setup_with_full(model, ToolRegistry::new(), |c| c.with_max_concurrent_delegations(2)).await;
+
+    let parent = CancellationToken::new();
+    let out = coord
+        .delegate_batch(
+            BatchDelegationRequest {
+                goal: Some("上游失败级联跳过测试".into()),
+                tasks: vec![
+                    BatchDelegationItem {
+                        id: Some("ok_sibling".into()),
+                        label: Some("独立分支".into()),
+                        request: request("独立任务正常执行"),
+                        depends_on: vec![],
+                        allow_partial_deps: false,
+                    },
+                    BatchDelegationItem {
+                        id: Some("bad_root".into()),
+                        label: Some("失败上游".into()),
+                        request: request("[FAIL] 会失败的上游"),
+                        depends_on: vec![],
+                        allow_partial_deps: false,
+                    },
+                    BatchDelegationItem {
+                        id: Some("downstream_1".into()),
+                        label: Some("下游一".into()),
+                        request: request("依赖失败上游"),
+                        depends_on: vec!["bad_root".into()],
+                        allow_partial_deps: false,
+                    },
+                    BatchDelegationItem {
+                        id: Some("downstream_2".into()),
+                        label: Some("下游二".into()),
+                        request: request("二级下游"),
+                        depends_on: vec!["downstream_1".into()],
+                        allow_partial_deps: false,
+                    },
+                ],
+                max_concurrency: Some(2),
+                fail_fast: false,
+            },
+            &ctx(&parent, AutoBridge(Decision::Allow)),
+            "run_parent",
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(out.status, TaskGroupStatus::PartialFailed);
+    assert_eq!(out.completed, 1);
+    assert_eq!(out.failed, 1);
+    assert_eq!(out.cancelled, 2);
+
+    assert_eq!(out.items[0].status, TaskStatus::Completed);
+    assert_eq!(out.items[1].status, TaskStatus::Failed);
+    assert_eq!(out.items[2].status, TaskStatus::Cancelled);
+    assert!(out.items[2].task_id.is_none(), "skipped downstream must not spawn a child Run");
+    assert!(out.items[2].summary.contains("skipped: upstream dependency 'bad_root'"));
+    assert_eq!(out.items[3].status, TaskStatus::Cancelled);
+    assert!(out.items[3].task_id.is_none());
+    assert!(out.items[3].summary.contains("skipped: upstream dependency 'downstream_1'"));
+
+    // Only the two root tasks actually spawned child Runs.
+    assert_eq!(tasks.list().await.len(), 2);
+    assert_eq!(seen_goals.lock().unwrap().len(), 2);
+    assert_eq!(coord.available_delegation_slots(), 2);
+}
+
+#[tokio::test]
+async fn batch_dependency_allow_partial_deps_runs_synthesis_with_failure_notice() {
+    use crate::subagent::{BatchDelegationItem, BatchDelegationRequest, TaskGroupStatus};
+
+    let seen_goals = Arc::new(Mutex::new(Vec::new()));
+    let model: Arc<dyn ModelBackend> = Arc::new(RecordingDependencyBackend {
+        seen_goals: Arc::clone(&seen_goals),
+    });
+    let (coord, tasks, _child_backend) =
+        setup_with_full(model, ToolRegistry::new(), |c| c.with_max_concurrent_delegations(2)).await;
+
+    let parent = CancellationToken::new();
+    let out = coord
+        .delegate_batch(
+            BatchDelegationRequest {
+                goal: Some("部分依赖容错汇合".into()),
+                tasks: vec![
+                    BatchDelegationItem {
+                        id: Some("runtime".into()),
+                        label: Some("Runtime".into()),
+                        request: request("审计 Runtime"),
+                        depends_on: vec![],
+                        allow_partial_deps: false,
+                    },
+                    BatchDelegationItem {
+                        id: Some("memory".into()),
+                        label: Some("Memory".into()),
+                        request: request("[FAIL] 审计 Memory"),
+                        depends_on: vec![],
+                        allow_partial_deps: false,
+                    },
+                    BatchDelegationItem {
+                        id: Some("plan".into()),
+                        label: Some("容错汇总".into()),
+                        request: request("尽力汇总可用结果"),
+                        depends_on: vec!["runtime".into(), "memory".into()],
+                        allow_partial_deps: true,
+                    },
+                ],
+                max_concurrency: Some(2),
+                fail_fast: false,
+            },
+            &ctx(&parent, AutoBridge(Decision::Allow)),
+            "run_parent",
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(out.status, TaskGroupStatus::PartialFailed);
+    assert_eq!(out.completed, 2);
+    assert_eq!(out.failed, 1);
+    assert_eq!(out.cancelled, 0);
+    assert_eq!(out.items[2].status, TaskStatus::Completed);
+    assert_eq!(tasks.list().await.len(), 3);
+
+    let recorded = seen_goals.lock().unwrap().clone();
+    let plan_prompt = recorded.last().expect("plan prompt");
+    assert!(plan_prompt.contains("id=runtime, status=completed"));
+    assert!(plan_prompt.contains("id=memory, status=failed"));
+    assert!(plan_prompt.contains("审计失败: 权限不足"));
+}
+
+#[tokio::test]
+async fn batch_dependency_validation_rejects_cycles_unknown_self_and_duplicates_with_zero_residue() {
+    use crate::subagent::{BatchDelegationItem, BatchDelegationRequest};
+
+    let (coord, tasks, child_backend) = setup_with_full(
+        Arc::new(MockBackend::new(vec![text_turn("不应到达")])),
+        ToolRegistry::new(),
+        |c| c.with_max_concurrent_delegations(2),
+    )
+    .await;
+    let parent = CancellationToken::new();
+
+    // 1) Duplicate task id.
+    let err = coord
+        .delegate_batch(
+            BatchDelegationRequest {
+                goal: None,
+                tasks: vec![
+                    BatchDelegationItem {
+                        id: Some("dup".into()),
+                        label: None,
+                        request: request("a"),
+                        depends_on: vec![],
+                        allow_partial_deps: false,
+                    },
+                    BatchDelegationItem {
+                        id: Some("dup".into()),
+                        label: None,
+                        request: request("b"),
+                        depends_on: vec![],
+                        allow_partial_deps: false,
+                    },
+                ],
+                max_concurrency: None,
+                fail_fast: false,
+            },
+            &ctx(&parent, AutoBridge(Decision::Allow)),
+            "run_parent",
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("duplicate task id"), "got: {err}");
+
+    // 2) Unknown depends_on target.
+    let err = coord
+        .delegate_batch(
+            BatchDelegationRequest {
+                goal: None,
+                tasks: vec![BatchDelegationItem {
+                    id: Some("a".into()),
+                    label: None,
+                    request: request("a"),
+                    depends_on: vec!["ghost".into()],
+                    allow_partial_deps: false,
+                }],
+                max_concurrency: None,
+                fail_fast: false,
+            },
+            &ctx(&parent, AutoBridge(Decision::Allow)),
+            "run_parent",
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("unknown id"), "got: {err}");
+
+    // 3) Self-dependency.
+    let err = coord
+        .delegate_batch(
+            BatchDelegationRequest {
+                goal: None,
+                tasks: vec![BatchDelegationItem {
+                    id: Some("self_task".into()),
+                    label: None,
+                    request: request("a"),
+                    depends_on: vec!["self_task".into()],
+                    allow_partial_deps: false,
+                }],
+                max_concurrency: None,
+                fail_fast: false,
+            },
+            &ctx(&parent, AutoBridge(Decision::Allow)),
+            "run_parent",
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("cannot depend on itself"), "got: {err}");
+
+    // 4) Cycle (a -> b -> c -> a).
+    let err = coord
+        .delegate_batch(
+            BatchDelegationRequest {
+                goal: None,
+                tasks: vec![
+                    BatchDelegationItem {
+                        id: Some("a".into()),
+                        label: None,
+                        request: request("a"),
+                        depends_on: vec!["c".into()],
+                        allow_partial_deps: false,
+                    },
+                    BatchDelegationItem {
+                        id: Some("b".into()),
+                        label: None,
+                        request: request("b"),
+                        depends_on: vec!["a".into()],
+                        allow_partial_deps: false,
+                    },
+                    BatchDelegationItem {
+                        id: Some("c".into()),
+                        label: None,
+                        request: request("c"),
+                        depends_on: vec!["b".into()],
+                        allow_partial_deps: false,
+                    },
+                ],
+                max_concurrency: None,
+                fail_fast: false,
+            },
+            &ctx(&parent, AutoBridge(Decision::Allow)),
+            "run_parent",
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("dependency cycle"), "got: {err}");
+
+    assert!(tasks.list().await.is_empty(), "zero task records on invalid graph");
+    assert!(
+        child_backend.task_groups(None).await.is_empty(),
+        "zero task groups on invalid graph"
+    );
+}
+
+#[tokio::test]
+async fn batch_dependency_upstream_injection_strictly_respects_goal_max_bytes() {
+    use crate::subagent::{BatchDelegationItem, BatchDelegationRequest, TaskGroupStatus};
+
+    let seen_goals = Arc::new(Mutex::new(Vec::new()));
+    let model: Arc<dyn ModelBackend> = Arc::new(RecordingDependencyBackend {
+        seen_goals: Arc::clone(&seen_goals),
+    });
+    // Tight goal cap (512 bytes) while upstream produces 3000 bytes of CJK.
+    let (coord, _tasks, _child_backend) = setup_with_full(model, ToolRegistry::new(), |c| {
+        c.with_max_concurrent_delegations(2).with_goal_max_bytes(512)
+    })
+    .await;
+
+    let parent = CancellationToken::new();
+    let out = coord
+        .delegate_batch(
+            BatchDelegationRequest {
+                goal: Some("上游结果截断边界测试".into()),
+                tasks: vec![
+                    BatchDelegationItem {
+                        id: Some("big".into()),
+                        label: Some("长输出上游".into()),
+                        request: request("[BIG_OUTPUT] produce large output"),
+                        depends_on: vec![],
+                        allow_partial_deps: false,
+                    },
+                    BatchDelegationItem {
+                        id: Some("sink".into()),
+                        label: Some("下游汇合".into()),
+                        request: request("汇总关键结论"),
+                        depends_on: vec!["big".into()],
+                        allow_partial_deps: false,
+                    },
+                ],
+                max_concurrency: Some(2),
+                fail_fast: false,
+            },
+            &ctx(&parent, AutoBridge(Decision::Allow)),
+            "run_parent",
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(out.status, TaskGroupStatus::Completed);
+    let recorded = seen_goals.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 2);
+    assert!(
+        recorded[1].len() <= 512,
+        "augmented downstream goal must fit within goal_max_bytes (512), got {}",
+        recorded[1].len()
+    );
+    assert!(recorded[1].contains("汇总关键结论"));
+    assert!(recorded[1].contains("task_result"));
+}
+
+#[tokio::test]
+async fn delegate_batch_tool_end_to_end_supports_depends_on_and_allow_partial_deps() {
+    use crate::subagent::DelegateBatchTool;
+
+    let seen_goals = Arc::new(Mutex::new(Vec::new()));
+    let model: Arc<dyn ModelBackend> = Arc::new(RecordingDependencyBackend {
+        seen_goals: Arc::clone(&seen_goals),
+    });
+    let (coord, tasks, _child_backend) =
+        setup_with_full(model, ToolRegistry::new(), |c| c.with_max_concurrent_delegations(3)).await;
+    let tool = DelegateBatchTool::new(coord);
+
+    let parent = CancellationToken::new();
+    let mut call_ctx = ctx(&parent, AutoBridge(Decision::Allow));
+    call_ctx.run_id = Some("run_dep_tool".into());
+
+    let output = tool
+        .call(
+            serde_json::json!({
+                "goal": "工具层依赖汇合",
+                "max_concurrency": 3,
+                "tasks": [
+                    { "id": "a", "label": "审计 A", "goal": "分析 A" },
+                    { "id": "b", "label": "审计 B", "goal": "分析 B" },
+                    {
+                        "id": "merge",
+                        "label": "汇合结论",
+                        "goal": "合并 A 与 B 的结论",
+                        "depends_on": ["a", "b"],
+                        "allow_partial_deps": false
+                    }
+                ]
+            }),
+            &call_ctx,
+        )
+        .await
+        .unwrap();
+
+    assert!(output.content.contains("3/3 completed"), "got: {}", output.content);
+    assert!(output.content.contains("[id=a]"));
+    assert!(output.content.contains("[id=b]"));
+    assert!(output.content.contains("[id=merge]"));
+    assert!(output.content.contains("综合结论:合并 A 与 B 的结论"));
+    assert_eq!(tasks.list().await.len(), 3);
 }

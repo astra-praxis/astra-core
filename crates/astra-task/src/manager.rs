@@ -19,9 +19,10 @@ use astra_events::RunEvent;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::UnboundedSender;
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
+use tokio_util::sync::CancellationToken;
 
 /// Default active (non-terminal) task bound; host config overrides.
 pub const DEFAULT_MAX_TASKS: usize = 256;
@@ -206,6 +207,10 @@ pub struct TaskManager {
     /// verified before any access (see [`ScopeHandle`]). Detached by
     /// default — no isolation until a host binds a scope.
     scope: ScopeHandle,
+    /// Monotonically increasing version bumped on every status transition so
+    /// `wait_terminal` waiters never miss notifications or steal wakeups
+    /// from one another.
+    state_version: watch::Sender<u64>,
 }
 
 impl TaskManager {
@@ -217,6 +222,7 @@ impl TaskManager {
     /// the host bridges it into its Run emitter with session/run envelope
     /// metadata.
     pub fn new(max_tasks: usize, events: Option<UnboundedSender<RunEvent>>) -> Self {
+        let (state_version, _rx) = watch::channel(0u64);
         Self {
             backends: HashMap::new(),
             tasks: Mutex::new(TaskMapState::default()),
@@ -227,6 +233,7 @@ impl TaskManager {
             store: None,
             store_tx: None,
             scope: ScopeHandle::default(),
+            state_version,
         }
     }
 
@@ -594,6 +601,242 @@ impl TaskManager {
         Ok(self.load_record(id).await?.task.status)
     }
 
+    /// Wait until `id` reaches any terminal [`TaskStatus`], returning that status.
+    ///
+    /// Semantics:
+    /// - Checks current state before blocking (including `TaskStore` read-through
+    ///   for evicted terminal tasks); already-terminal tasks return immediately.
+    /// - Subscribes to the internal version watch *before* reading state so
+    ///   transitions cannot be missed and concurrent waiters never steal wakeups.
+    /// - Cancelling `cancel` or hitting `timeout` aborts only this wait — the
+    ///   underlying task keeps running untouched.
+    /// - Unknown or out-of-scope tasks return `Err(Error::NotFound(_))`;
+    ///   `TaskStore` errors propagate as-is.
+    pub async fn wait_terminal(
+        &self,
+        id: &TaskId,
+        timeout: Option<Duration>,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<TaskStatus> {
+        let mut rx = self.state_version.subscribe();
+        let deadline = timeout.map(|d| tokio::time::Instant::now() + d);
+
+        loop {
+            let _ = rx.borrow_and_update();
+
+            let rec = self.load_record(id).await?;
+            if rec.task.status.is_terminal() {
+                return Ok(rec.task.status);
+            }
+
+            tokio::select! {
+                biased;
+                _ = async {
+                    match cancel {
+                        Some(token) => token.cancelled().await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    return Err(Error::Cancelled);
+                }
+                _ = async {
+                    match deadline {
+                        Some(d) => tokio::time::sleep_until(d).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    return Err(Error::Other(format!(
+                        "astra-task: timed out waiting for task {} to reach terminal state",
+                        id.0
+                    )));
+                }
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        let rec = self.load_record(id).await?;
+                        if rec.task.status.is_terminal() {
+                            return Ok(rec.task.status);
+                        }
+                        return Err(Error::Other(format!(
+                            "astra-task: state watch closed while waiting for task {}",
+                            id.0
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Wait until at least one task in `ids` reaches a terminal [`TaskStatus`],
+    /// returning all currently-terminal `(TaskId, TaskStatus)` pairs in
+    /// deduplicated input order.
+    ///
+    /// Semantics mirror [`TaskManager::wait_terminal`]:
+    /// - Empty `ids` returns an error.
+    /// - Subscribes to `state_version` before inspecting state (no missed wakeups).
+    /// - Unknown or out-of-scope ids return `Err(Error::NotFound(_))`.
+    /// - Cancelling `cancel` or hitting `timeout` aborts only this wait; the
+    ///   underlying tasks keep running untouched.
+    pub async fn wait_any(
+        &self,
+        ids: &[TaskId],
+        timeout: Option<Duration>,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Vec<(TaskId, TaskStatus)>> {
+        if ids.is_empty() {
+            return Err(Error::Other(
+                "astra-task: wait_any requires at least one task id".into(),
+            ));
+        }
+        let mut unique_ids: Vec<TaskId> = Vec::with_capacity(ids.len());
+        for id in ids {
+            if !unique_ids.iter().any(|existing| existing == id) {
+                unique_ids.push(id.clone());
+            }
+        }
+
+        let mut rx = self.state_version.subscribe();
+        let deadline = timeout.map(|d| tokio::time::Instant::now() + d);
+
+        loop {
+            let _ = rx.borrow_and_update();
+
+            let mut terminal = Vec::new();
+            for id in &unique_ids {
+                let rec = self.load_record(id).await?;
+                if rec.task.status.is_terminal() {
+                    terminal.push((id.clone(), rec.task.status));
+                }
+            }
+            if !terminal.is_empty() {
+                return Ok(terminal);
+            }
+
+            tokio::select! {
+                biased;
+                _ = async {
+                    match cancel {
+                        Some(token) => token.cancelled().await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    return Err(Error::Cancelled);
+                }
+                _ = async {
+                    match deadline {
+                        Some(d) => tokio::time::sleep_until(d).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    return Err(Error::Other(
+                        "astra-task: timed out waiting for any task to reach terminal state".into(),
+                    ));
+                }
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        let mut terminal = Vec::new();
+                        for id in &unique_ids {
+                            let rec = self.load_record(id).await?;
+                            if rec.task.status.is_terminal() {
+                                terminal.push((id.clone(), rec.task.status));
+                            }
+                        }
+                        if !terminal.is_empty() {
+                            return Ok(terminal);
+                        }
+                        return Err(Error::Other(
+                            "astra-task: state watch closed while waiting for tasks".into(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Wait until every task in `ids` reaches a terminal [`TaskStatus`],
+    /// returning `(TaskId, TaskStatus)` pairs in deduplicated input order.
+    ///
+    /// Shares one `timeout` and `cancel` token across the entire set; aborting
+    /// the wait leaves all underlying tasks untouched.
+    pub async fn wait_all(
+        &self,
+        ids: &[TaskId],
+        timeout: Option<Duration>,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Vec<(TaskId, TaskStatus)>> {
+        if ids.is_empty() {
+            return Err(Error::Other(
+                "astra-task: wait_all requires at least one task id".into(),
+            ));
+        }
+        let mut unique_ids: Vec<TaskId> = Vec::with_capacity(ids.len());
+        for id in ids {
+            if !unique_ids.iter().any(|existing| existing == id) {
+                unique_ids.push(id.clone());
+            }
+        }
+
+        let mut rx = self.state_version.subscribe();
+        let deadline = timeout.map(|d| tokio::time::Instant::now() + d);
+
+        loop {
+            let _ = rx.borrow_and_update();
+
+            let mut results = Vec::with_capacity(unique_ids.len());
+            let mut all_terminal = true;
+            for id in &unique_ids {
+                let rec = self.load_record(id).await?;
+                if !rec.task.status.is_terminal() {
+                    all_terminal = false;
+                }
+                results.push((id.clone(), rec.task.status));
+            }
+            if all_terminal {
+                return Ok(results);
+            }
+
+            tokio::select! {
+                biased;
+                _ = async {
+                    match cancel {
+                        Some(token) => token.cancelled().await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    return Err(Error::Cancelled);
+                }
+                _ = async {
+                    match deadline {
+                        Some(d) => tokio::time::sleep_until(d).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    return Err(Error::Other(
+                        "astra-task: timed out waiting for all tasks to reach terminal state".into(),
+                    ));
+                }
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        let mut results = Vec::with_capacity(unique_ids.len());
+                        let mut all_terminal = true;
+                        for id in &unique_ids {
+                            let rec = self.load_record(id).await?;
+                            if !rec.task.status.is_terminal() {
+                                all_terminal = false;
+                            }
+                            results.push((id.clone(), rec.task.status));
+                        }
+                        if all_terminal {
+                            return Ok(results);
+                        }
+                        return Err(Error::Other(
+                            "astra-task: state watch closed while waiting for tasks".into(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
     /// Backend handle of a task without consulting the backend (scope-checked;
     /// `None` = unknown id or another scope's task). Lets hosts resolve an
     /// adopted handle's external id — e.g. shell tools mapping the unified
@@ -816,7 +1059,7 @@ impl TaskManager {
     /// Apply the frozen transition table under the map lock. This is the
     /// only mutation path for `task.status`.
     async fn apply(&self, id: TaskId, to: TaskStatus) -> Result<TaskStatus> {
-        let (next, evicted) = {
+        let (next, evicted, id_evicted) = {
             let mut state = self.tasks.lock().await;
             let r = state
                 .get_mut(&id)
@@ -856,10 +1099,17 @@ impl TaskManager {
             } else {
                 Vec::new()
             };
-            (next, evicted)
+            let id_evicted = evicted.iter().any(|r| r.task.id == id);
+            if !id_evicted {
+                self.state_version.send_modify(|v| *v = v.wrapping_add(1));
+            }
+            (next, evicted, id_evicted)
         };
         if !evicted.is_empty() {
             self.flush_evicted(evicted).await;
+            if id_evicted {
+                self.state_version.send_modify(|v| *v = v.wrapping_add(1));
+            }
         }
         Ok(next)
     }

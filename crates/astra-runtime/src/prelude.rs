@@ -33,8 +33,8 @@ pub use crate::model::{
 
 // ===== Permission =====
 pub use crate::permissions::{
-    AutoBridge, Decision, PermissionBridge, PermissionPrecheck, PermissionRequest,
-    ReadOnlyShellPrecheck, RuleProvider, ToolPolicy,
+    AutoBridge, Decision, PermissionBridge, PermissionCorrelation, PermissionOrigin,
+    PermissionPrecheck, PermissionRequest, ReadOnlyShellPrecheck, RuleProvider, ToolPolicy,
 };
 
 // ===== Question bridge =====

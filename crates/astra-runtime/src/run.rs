@@ -391,10 +391,23 @@ pub(crate) async fn execute_outcome(
     // via ToolContext so long-running operations can honor the same budget
     let deadline: Option<tokio::time::Instant> =
         config.max_runtime.map(|d| tokio::time::Instant::now() + d);
+    // Run-scoped cancellation token derived from the caller's `cancel` token.
+    // Cancelling this on exit ensures any background delegated child Runs
+    // spawned during this Run unwind cleanly when the parent Run finishes
+    // (whether via completion, failure, deadline, or cancel), without
+    // cancelling the caller's outer token or long-lived shell_background tasks.
+    let run_scope_cancel = cancel.child_token();
+    struct RunScopeCancelGuard(CancellationToken);
+    impl Drop for RunScopeCancelGuard {
+        fn drop(&mut self) {
+            self.0.cancel();
+        }
+    }
+    let _run_scope_guard = RunScopeCancelGuard(run_scope_cancel.clone());
     let ctx = ToolContext {
         project_root,
         bridge,
-        cancelled: cancel.clone(),
+        cancelled: run_scope_cancel,
         deadline,
         run_id: Some(config.run_id.clone()),
         tool_call_id: None,
@@ -1106,6 +1119,16 @@ async fn run_loop(
                         tool_name: call.name.clone(),
                         summary: args_summary,
                         arguments: call.arguments.clone(),
+                        origin: if config.parent_run_id.is_some() {
+                            astra_permission::PermissionOrigin::ChildRun
+                        } else {
+                            astra_permission::PermissionOrigin::TopLevelRun
+                        },
+                        correlation: astra_permission::PermissionCorrelation {
+                            run_id: Some(config.run_id.clone()),
+                            parent_run_id: config.parent_run_id.clone(),
+                            parent_tool_call_id: None,
+                        },
                     };
                     let d = tokio::select! {
                         biased;

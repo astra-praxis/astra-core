@@ -140,6 +140,8 @@ mod tests {
             tool_name: "write_file".into(),
             summary: "test".into(),
             arguments: serde_json::json!({}),
+            origin: astra_permission::PermissionOrigin::TopLevelRun,
+            correlation: astra_permission::PermissionCorrelation::default(),
         };
         let decision = tokio::time::timeout(
             std::time::Duration::from_millis(100),

@@ -798,3 +798,275 @@ async fn stale_store_read_through_never_overwrites_concurrent_live_update() {
     assert_eq!(mgr.active_len().await, 1);
     assert_eq!(mgr.terminal_cache_len().await, 0);
 }
+
+// ===== Phase 1C：TaskManager::wait_terminal 等待原语 =====
+
+#[tokio::test]
+async fn wait_terminal_returns_immediately_when_already_terminal() {
+    let mgr =
+        TaskManager::new(DEFAULT_MAX_TASKS, None).with_backend(Arc::new(LocalBackend::default()));
+    let view = mgr
+        .start(internal_req("sleep_5:instant"))
+        .await
+        .expect("start");
+    assert_eq!(
+        wait_terminal(&mgr, &view.id, 2000).await,
+        TaskStatus::Completed
+    );
+
+    // Already terminal: returns immediately even with zero timeout or cancelled token.
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    cancelled.cancel();
+    let status = mgr
+        .wait_terminal(&view.id, Some(Duration::ZERO), Some(&cancelled))
+        .await
+        .expect("already terminal must return immediately");
+    assert_eq!(status, TaskStatus::Completed);
+}
+
+#[tokio::test]
+async fn wait_terminal_wakes_when_task_reaches_terminal() {
+    let mgr = Arc::new(
+        TaskManager::new(DEFAULT_MAX_TASKS, None).with_backend(Arc::new(LocalBackend::default())),
+    );
+    let view = mgr
+        .start(internal_req("sleep_10000:bg"))
+        .await
+        .expect("start");
+
+    let waiter = tokio::spawn({
+        let mgr = Arc::clone(&mgr);
+        let id = view.id.clone();
+        async move { mgr.wait_terminal(&id, Some(Duration::from_secs(5)), None).await }
+    });
+
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    mgr.cancel(&view.id).await.expect("cancel");
+
+    let status = waiter.await.expect("join").expect("wait_terminal");
+    assert_eq!(status, TaskStatus::Cancelled);
+}
+
+#[tokio::test]
+async fn wait_terminal_wakes_all_concurrent_waiters() {
+    let mgr = Arc::new(
+        TaskManager::new(DEFAULT_MAX_TASKS, None).with_backend(Arc::new(LocalBackend::default())),
+    );
+    let view = mgr
+        .start(internal_req("sleep_10000:shared"))
+        .await
+        .expect("start");
+
+    let mut waiters = Vec::new();
+    for _ in 0..5 {
+        let mgr = Arc::clone(&mgr);
+        let id = view.id.clone();
+        waiters.push(tokio::spawn(async move {
+            mgr.wait_terminal(&id, Some(Duration::from_secs(5)), None)
+                .await
+        }));
+    }
+
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    mgr.cancel(&view.id).await.expect("cancel");
+
+    for w in waiters {
+        let status = w.await.expect("join").expect("waiter must wake");
+        assert_eq!(status, TaskStatus::Cancelled);
+    }
+}
+
+#[tokio::test]
+async fn wait_terminal_timeout_does_not_cancel_task() {
+    let mgr =
+        TaskManager::new(DEFAULT_MAX_TASKS, None).with_backend(Arc::new(LocalBackend::default()));
+    let view = mgr
+        .start(internal_req("sleep_10000:slow"))
+        .await
+        .expect("start");
+
+    let err = mgr
+        .wait_terminal(&view.id, Some(Duration::from_millis(40)), None)
+        .await
+        .expect_err("must time out");
+    assert!(
+        err.to_string().contains("timed out"),
+        "expected timeout error, got {err:?}"
+    );
+    // Underlying task stays Running.
+    assert_eq!(mgr.status(&view.id).await.unwrap(), TaskStatus::Running);
+    let _ = mgr.cancel(&view.id).await;
+}
+
+#[tokio::test]
+async fn wait_terminal_cancel_does_not_cancel_task() {
+    let mgr = Arc::new(
+        TaskManager::new(DEFAULT_MAX_TASKS, None).with_backend(Arc::new(LocalBackend::default())),
+    );
+    let view = mgr
+        .start(internal_req("sleep_10000:still-running"))
+        .await
+        .expect("start");
+
+    let wait_cancel = tokio_util::sync::CancellationToken::new();
+    let waiter = tokio::spawn({
+        let mgr = Arc::clone(&mgr);
+        let id = view.id.clone();
+        let token = wait_cancel.clone();
+        async move {
+            mgr.wait_terminal(&id, Some(Duration::from_secs(5)), Some(&token))
+                .await
+        }
+    });
+
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    wait_cancel.cancel();
+
+    let err = waiter.await.expect("join").expect_err("waiter cancelled");
+    assert!(
+        matches!(err, Error::Cancelled),
+        "expected Error::Cancelled, got {err:?}"
+    );
+    // Underlying task is untouched and remains Running.
+    assert_eq!(mgr.status(&view.id).await.unwrap(), TaskStatus::Running);
+    let _ = mgr.cancel(&view.id).await;
+}
+
+#[tokio::test]
+async fn wait_terminal_handles_rapid_consecutive_transitions() {
+    use crate::backend::CancelOutcome;
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    struct TwoStepBackend {
+        // 0 = Running, 1 = Cancelling, 2 = Cancelled
+        phase: AtomicU8,
+    }
+
+    #[async_trait]
+    impl TaskBackend for TwoStepBackend {
+        fn kind(&self) -> &'static str {
+            "internal"
+        }
+        async fn start(&self, _t: &Task) -> Result<TaskHandle> {
+            Ok(TaskHandle {
+                kind: "internal".into(),
+                external_id: "two-step".into(),
+            })
+        }
+        async fn status(&self, _h: &TaskHandle) -> Result<TaskStatus> {
+            match self.phase.load(Ordering::SeqCst) {
+                0 => Ok(TaskStatus::Running),
+                1 => Ok(TaskStatus::Cancelling),
+                _ => Ok(TaskStatus::Cancelled),
+            }
+        }
+        async fn result(&self, _h: &TaskHandle) -> Result<TaskResult> {
+            Ok(TaskResult::failed("cancelled"))
+        }
+        async fn cancel(&self, _h: &TaskHandle) -> Result<()> {
+            self.phase.store(1, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn cancel_detailed(&self, _h: &TaskHandle) -> Result<CancelOutcome> {
+            self.phase.store(1, Ordering::SeqCst);
+            Ok(CancelOutcome::Requested)
+        }
+    }
+
+    let backend = Arc::new(TwoStepBackend {
+        phase: AtomicU8::new(0),
+    });
+    let mgr = Arc::new(TaskManager::new(DEFAULT_MAX_TASKS, None).with_backend(backend.clone()));
+    let view = mgr.start(internal_req("two-step")).await.expect("start");
+
+    let waiter = tokio::spawn({
+        let mgr = Arc::clone(&mgr);
+        let id = view.id.clone();
+        async move { mgr.wait_terminal(&id, Some(Duration::from_secs(5)), None).await }
+    });
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    // Rapid back-to-back transitions: Running -> Cancelling -> Cancelled.
+    assert!(matches!(
+        mgr.cancel(&view.id).await.unwrap(),
+        CancelOutcome::Requested
+    ));
+    backend.phase.store(2, Ordering::SeqCst);
+    assert_eq!(mgr.refresh(&view.id).await.unwrap(), TaskStatus::Cancelled);
+
+    let status = waiter.await.expect("join").expect("wait_terminal");
+    assert_eq!(status, TaskStatus::Cancelled);
+}
+
+#[tokio::test]
+async fn wait_terminal_reads_through_store_for_evicted_terminal_and_zero_cache() {
+    let store = Arc::new(MemStore::default());
+    let mgr = Arc::new(
+        TaskManager::new(4, None)
+            .with_max_terminal_cache(0)
+            .with_store(store.clone())
+            .with_backend(Arc::new(LocalBackend::default())),
+    );
+
+    // 1) Live transition with max_terminal_cache = 0: flush_evicted completes
+    //    before waking waiters, so wait_terminal reads through TaskStore cleanly.
+    let v1 = mgr
+        .start(internal_req("sleep_10000:zero-cache"))
+        .await
+        .expect("start");
+    let waiter = tokio::spawn({
+        let mgr = Arc::clone(&mgr);
+        let id = v1.id.clone();
+        async move { mgr.wait_terminal(&id, Some(Duration::from_secs(5)), None).await }
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    mgr.cancel(&v1.id).await.expect("cancel");
+    assert_eq!(
+        waiter.await.expect("join").expect("zero-cache wait"),
+        TaskStatus::Cancelled
+    );
+    assert_eq!(mgr.terminal_cache_len().await, 0);
+
+    // 2) Already evicted terminal task: wait_terminal reads through TaskStore
+    //    and returns immediately.
+    let immediate = mgr
+        .wait_terminal(&v1.id, Some(Duration::from_millis(100)), None)
+        .await
+        .expect("evicted terminal read-through");
+    assert_eq!(immediate, TaskStatus::Cancelled);
+}
+
+#[tokio::test]
+async fn wait_terminal_returns_not_found_for_unknown_or_out_of_scope_task() {
+    let scope = crate::task::ScopeHandle::new();
+    scope.set(Some("user-a".into()));
+    let mgr = TaskManager::new(8, None)
+        .with_scope(scope.clone())
+        .with_backend(Arc::new(LocalBackend::default()));
+
+    // Unknown task id -> NotFound immediately.
+    let missing = mgr
+        .wait_terminal(
+            &TaskId("task_unknown".into()),
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .expect_err("unknown id must fail");
+    assert!(matches!(missing, Error::NotFound(_)));
+
+    // Out-of-scope task -> NotFound immediately.
+    let view = mgr
+        .start(internal_req("sleep_10000:scoped"))
+        .await
+        .expect("start");
+    scope.set(Some("user-b".into()));
+    let hidden = mgr
+        .wait_terminal(&view.id, Some(Duration::from_secs(5)), None)
+        .await
+        .expect_err("other scope must be NotFound");
+    assert!(matches!(hidden, Error::NotFound(_)));
+
+    scope.set(Some("user-a".into()));
+    let _ = mgr.cancel(&view.id).await;
+}

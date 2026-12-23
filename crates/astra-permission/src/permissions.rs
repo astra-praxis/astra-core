@@ -17,6 +17,40 @@ use crate::texts::TextPack;
 use astra_error::{Error, Result};
 use astra_events::Decision;
 
+/// Where a runtime permission request originated.
+///
+/// Separates call origin from `tool_call_id` so host bridges do not have to
+/// infer whether a request is a one-shot in-tool confirmation vs. a delegated
+/// child Run's loop-level confirmation from an empty call id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionOrigin {
+    /// Normal loop-level tool confirmation in a top-level Run (`run_loop`
+    /// already emitted `RunEvent::PermissionRequested` under `tool_call_id`).
+    #[default]
+    TopLevelRun,
+    /// Loop-level tool confirmation inside a delegated child Run (child events
+    /// are not forwarded to the parent UI stream, so the host bridge must emit
+    /// a visible prompt, while still honoring inherited Session/Project grants).
+    ChildRun,
+    /// Mid-execution supplementary/paid confirmation via
+    /// `ToolContext::request_permission` (e.g. `generate_image`). Always
+    /// one-shot (`Once` only) and never satisfied by Session/Project grants.
+    InTool,
+}
+
+/// Parent/child Run and tool-call correlation metadata for a permission request.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionCorrelation {
+    /// Run executing the tool (for a child Run, this is the child's `run_id`).
+    pub run_id: Option<String>,
+    /// Parent Run id when the request originated inside a delegated child Run.
+    pub parent_run_id: Option<String>,
+    /// Originating parent `delegate_task` call id (or the active tool call id
+    /// for top-level `InTool` requests).
+    pub parent_tool_call_id: Option<String>,
+}
+
 /// Permission request (data sent to the frontend confirmation card; the host
 /// layer renders it and collects the decision)
 #[derive(Debug, Clone)]
@@ -28,6 +62,34 @@ pub struct PermissionRequest {
     /// Full arguments (used by host bridges implementing smart auto-allow
     /// policies, e.g. auto-allowing project-internal shell commands)
     pub arguments: serde_json::Value,
+    /// Explicit call origin: top-level Run loop, delegated child Run loop, or
+    /// in-tool supplementary confirmation.
+    pub origin: PermissionOrigin,
+    /// Run and call linkage metadata.
+    pub correlation: PermissionCorrelation,
+}
+
+impl PermissionRequest {
+    /// Whether this request is a mid-execution supplementary/paid confirmation
+    /// (`Once` only; never satisfied by Session/Project grants).
+    pub fn is_in_tool(&self) -> bool {
+        self.origin == PermissionOrigin::InTool
+    }
+
+    /// Whether this request originated from a delegated child Run's tool loop.
+    pub fn is_child_run(&self) -> bool {
+        self.origin == PermissionOrigin::ChildRun
+    }
+
+    /// Whether the host bridge must synthesize and emit its own visible
+    /// confirmation event (true for `ChildRun` and `InTool`, or legacy callers
+    /// that leave `tool_call_id` empty).
+    pub fn needs_bridge_event(&self) -> bool {
+        matches!(
+            self.origin,
+            PermissionOrigin::ChildRun | PermissionOrigin::InTool
+        ) || self.tool_call_id.is_empty()
+    }
 }
 
 /// Runtime approval bridge: the core library depends on neither Tauri nor the

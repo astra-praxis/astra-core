@@ -357,6 +357,261 @@ impl AgentTool for TaskCancelTool {
     }
 }
 
+// ===== task_wait =====
+
+/// Default wait timeout for `task_wait` when the caller omits `timeout_secs`.
+const DEFAULT_WAIT_TIMEOUT_SECS: u64 = 120;
+/// Upper bound for `task_wait`'s `timeout_secs` parameter.
+const MAX_WAIT_TIMEOUT_SECS: u64 = 600;
+/// Gentle background refresh interval so poll-only backends (shell/MCP/local)
+/// settle promptly while push-based backends (subagent) still wake immediately
+/// via `TaskManager::wait_any` / `wait_all`.
+const WAIT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
+/// Per-task preview budget inside `task_wait`'s response.
+const WAIT_PREVIEW_PER_TASK_BYTES: usize = 2048;
+/// Total response budget for `task_wait`.
+const WAIT_TOTAL_MAX_BYTES: usize = 16 * 1024;
+
+fn clip_wait_text(s: &str, max_bytes: usize) -> (&str, bool) {
+    if s.len() <= max_bytes {
+        return (s, false);
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    (&s[..cut], true)
+}
+
+struct TaskWaitTool {
+    manager: Arc<TaskManager>,
+}
+
+#[async_trait::async_trait]
+impl AgentTool for TaskWaitTool {
+    fn name(&self) -> &str {
+        "task_wait"
+    }
+
+    fn category(&self) -> ToolCategory {
+        ToolCategory::Shell
+    }
+
+    fn risk(&self) -> ToolRisk {
+        ToolRisk::Low
+    }
+
+    fn description(&self) -> &str {
+        "Wait for one or more async tasks (such as background delegate_task \
+         runs, shell_background, or generation tasks) to reach a terminal \
+         state. Use mode='any' (default) to wake up as soon as the first task \
+         finishes so you can react dynamically (e.g. spawn follow-ups or cancel \
+         no-longer-needed sibling tasks with task_cancel), or mode='all' to \
+         wait until every listed task settles. Returns terminal statuses with \
+         bounded result summaries plus the current status of any still-running \
+         tasks. A wait timeout returns current statuses without cancelling the \
+         underlying tasks."
+    }
+
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "required": ["task_ids"],
+            "properties": {
+                "task_ids": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": { "type": "string" },
+                    "description": "One or more task IDs to wait for (e.g. [\"task_1\", \"task_2\"])"
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["any", "all"],
+                    "description": "'any' (default) wakes as soon as at least one task finishes; 'all' waits until every task finishes"
+                },
+                "timeout_secs": {
+                    "type": "integer",
+                    "description": format!(
+                        "Optional wait timeout in seconds (default {DEFAULT_WAIT_TIMEOUT_SECS}, max {MAX_WAIT_TIMEOUT_SECS}; clamped to parent run's remaining time). Reaching timeout does not cancel tasks."
+                    )
+                }
+            }
+        })
+    }
+
+    async fn call(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput> {
+        let raw_ids = args
+            .get("task_ids")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| Error::tool("task_wait", "missing task_ids (array of strings)"))?;
+        if raw_ids.is_empty() {
+            return Err(Error::tool("task_wait", "task_ids must not be empty"));
+        }
+
+        let mut task_ids: Vec<TaskId> = Vec::with_capacity(raw_ids.len());
+        for (i, entry) in raw_ids.iter().enumerate() {
+            let raw = entry.as_str().map(str::trim).ok_or_else(|| {
+                Error::tool("task_wait", format!("task_ids[{i}]: expected string"))
+            })?;
+            if raw.is_empty() {
+                return Err(Error::tool(
+                    "task_wait",
+                    format!("task_ids[{i}]: task_id must not be empty"),
+                ));
+            }
+            let id = TaskId(raw.to_string());
+            if !task_ids.iter().any(|existing| existing == &id) {
+                task_ids.push(id);
+            }
+        }
+
+        let mode = match args.get("mode").and_then(|v| v.as_str()) {
+            None | Some("any") => "any",
+            Some("all") => "all",
+            Some(other) => {
+                return Err(Error::tool(
+                    "task_wait",
+                    format!("invalid mode '{other}' (expected 'any' or 'all')"),
+                ));
+            }
+        };
+
+        let requested_secs = args
+            .get("timeout_secs")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(DEFAULT_WAIT_TIMEOUT_SECS)
+            .clamp(1, MAX_WAIT_TIMEOUT_SECS);
+        let requested_timeout = std::time::Duration::from_secs(requested_secs);
+        let effective_timeout = match ctx.remaining_time() {
+            Some(rem) => rem.min(requested_timeout),
+            None => requested_timeout,
+        };
+
+        // Initial refresh validates every id (surfacing NotFound immediately)
+        // and updates poll-only backends before blocking.
+        for id in &task_ids {
+            self.manager
+                .refresh(id)
+                .await
+                .map_err(|e| Error::tool("task_wait", e.to_string()))?;
+        }
+
+        // Background refresher for poll-only backends; stopped automatically
+        // as soon as the wait future settles.
+        let poll_stop = tokio_util::sync::CancellationToken::new();
+        let poll_handle = {
+            let mgr = Arc::clone(&self.manager);
+            let ids = task_ids.clone();
+            let stop = poll_stop.clone();
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(WAIT_POLL_INTERVAL);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                ticker.tick().await; // skip immediate tick (just refreshed)
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = stop.cancelled() => break,
+                        _ = ticker.tick() => {
+                            for id in &ids {
+                                let _ = mgr.refresh(id).await;
+                            }
+                        }
+                    }
+                }
+            })
+        };
+
+        let wait_result = if mode == "all" {
+            self.manager
+                .wait_all(&task_ids, Some(effective_timeout), Some(&ctx.cancelled))
+                .await
+        } else {
+            self.manager
+                .wait_any(&task_ids, Some(effective_timeout), Some(&ctx.cancelled))
+                .await
+        };
+        poll_stop.cancel();
+        let _ = poll_handle.await;
+
+        let timed_out = match wait_result {
+            Ok(_) => false,
+            Err(Error::Cancelled) => return Err(Error::Cancelled),
+            Err(Error::NotFound(msg)) => return Err(Error::tool("task_wait", msg)),
+            Err(Error::Other(msg)) if msg.contains("timed out") => true,
+            Err(e) => return Err(Error::tool("task_wait", e.to_string())),
+        };
+
+        // Snapshot final statuses for all requested task_ids in input order.
+        let mut terminal_entries: Vec<(TaskId, TaskStatus)> = Vec::new();
+        let mut running_entries: Vec<(TaskId, TaskStatus)> = Vec::new();
+        for id in &task_ids {
+            let status = self
+                .manager
+                .status(id)
+                .await
+                .map_err(|e| Error::tool("task_wait", e.to_string()))?;
+            if status.is_terminal() {
+                terminal_entries.push((id.clone(), status));
+            } else {
+                running_entries.push((id.clone(), status));
+            }
+        }
+
+        let mut out = if timed_out {
+            format!(
+                "task_wait ({mode}) timed out after {}s — {} terminal, {} still running\n",
+                effective_timeout.as_secs(),
+                terminal_entries.len(),
+                running_entries.len()
+            )
+        } else {
+            format!(
+                "task_wait ({mode}) settled — {} terminal, {} still running\n",
+                terminal_entries.len(),
+                running_entries.len()
+            )
+        };
+
+        if !terminal_entries.is_empty() {
+            let per_task_cap = (WAIT_TOTAL_MAX_BYTES / terminal_entries.len().max(1))
+                .min(WAIT_PREVIEW_PER_TASK_BYTES);
+            for (id, status) in &terminal_entries {
+                out.push_str(&format!("\n[{}] {}", id.0, status_label(*status)));
+                if let Ok(res) = self.manager.result(id).await {
+                    let trimmed = res.text.trim();
+                    if !trimmed.is_empty() {
+                        let (preview, clipped) = clip_wait_text(trimmed, per_task_cap);
+                        out.push('\n');
+                        out.push_str(preview);
+                        if clipped || res.truncated {
+                            out.push_str(&format!(
+                                "\n…[truncated; fetch full output with task_result task_id=\"{}\"]",
+                                id.0
+                            ));
+                        }
+                    }
+                }
+                out.push('\n');
+            }
+        }
+
+        if !running_entries.is_empty() {
+            out.push_str("\nstill running:\n");
+            for (id, status) in &running_entries {
+                out.push_str(&format!("- {} [{}]\n", id.0, status_label(*status)));
+            }
+        }
+
+        let (bounded, clipped) = clip_wait_text(&out, WAIT_TOTAL_MAX_BYTES);
+        let final_text = if clipped {
+            format!("{bounded}\n…[output truncated; inspect individual tasks with task_result]")
+        } else {
+            out
+        };
+        Ok(ToolOutput::from(final_text))
+    }
+}
+
 /// Load one persisted asset and normalize it into a bounded inline PNG.
 /// Errors are returned bare (no tool-name prefix) so the task_result text can
 /// quote them directly; the caller reports them explicitly (D7).
@@ -385,8 +640,9 @@ async fn load_normalized_image(
     }
 }
 
-/// Register the three task tools onto `reg` (host supplies the shared
-/// [`TaskManager`]; registration order does not matter, first wins).
+/// Register the task tools (`task_status` / `task_result` / `task_cancel` /
+/// `task_wait`) onto `reg` (host supplies the shared [`TaskManager`];
+/// registration order does not matter, first wins).
 pub fn register(reg: ToolRegistry, manager: Arc<TaskManager>) -> ToolRegistry {
     register_with_assets(reg, manager, None)
 }
@@ -406,7 +662,10 @@ pub fn register_with_assets(
         manager: Arc::clone(&manager),
         assets,
     })
-    .register(TaskCancelTool { manager })
+    .register(TaskCancelTool {
+        manager: Arc::clone(&manager),
+    })
+    .register(TaskWaitTool { manager })
 }
 
 #[cfg(test)]

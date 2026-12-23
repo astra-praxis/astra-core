@@ -126,6 +126,12 @@ impl ToolContext {
             tool_name: tool_name.to_string(),
             summary,
             arguments: serde_json::Value::Null,
+            origin: astra_permission::PermissionOrigin::InTool,
+            correlation: astra_permission::PermissionCorrelation {
+                run_id: self.run_id.clone(),
+                parent_run_id: None,
+                parent_tool_call_id: self.tool_call_id.clone(),
+            },
         };
         tokio::select! {
             _ = self.cancelled.cancelled() => Decision::Deny,

@@ -18,7 +18,8 @@ pub use astra_events::Decision;
 pub use astra_local as texts;
 pub use permissions::{
     decide, ensure_within_root, ensure_within_root_with, validate_args, validate_args_with,
-    AutoBridge, PermissionBridge, PermissionRequest, ToolPolicy,
+    AutoBridge, PermissionBridge, PermissionCorrelation, PermissionOrigin, PermissionRequest,
+    ToolPolicy,
 };
 pub use policy::{
     decide_rules, security_veto, security_veto_with, shell_veto_reason, shell_veto_reason_with,

@@ -32,6 +32,7 @@ pub mod run;
 pub mod runtime;
 pub mod session_hub;
 pub mod subagent;
+pub mod subagent_batch;
 pub mod thread;
 pub mod thread_store;
 
@@ -65,8 +66,8 @@ pub use astra_permission::texts;
 pub use astra_permission::texts::{SharedTextPack, TextPack};
 pub use astra_permission::{
     decide, ensure_within_root, ensure_within_root_with, strict_readonly_shell, validate_args,
-    validate_args_with, AutoBridge, Decision, PermissionBridge, PermissionPrecheck,
-    PermissionRequest, ReadOnlyShellPrecheck, ToolPolicy,
+    validate_args_with, AutoBridge, Decision, PermissionBridge, PermissionCorrelation,
+    PermissionOrigin, PermissionPrecheck, PermissionRequest, ReadOnlyShellPrecheck, ToolPolicy,
 };
 
 pub use astra_tools::ask_tool::{AskUserTool, AutoAnswerBridge, UserQuestionBridge};
