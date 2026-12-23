@@ -3633,3 +3633,280 @@ async fn delegate_batch_tool_end_to_end_supports_depends_on_and_allow_partial_de
     assert!(output.content.contains("综合结论:合并 A 与 B 的结论"));
     assert_eq!(tasks.list().await.len(), 3);
 }
+
+// ===== Phase 4：动态 Agent 协作（非阻塞委派 + task_wait + 中途取消 + 父退出防孤儿）=====
+
+/// Phase 4 Scenario C（动态探索）：
+/// 父 Agent 非阻塞启动 2 个并行探测子任务（fast + hang）→ `task_wait(mode="any")`
+/// 在快任务完成时立即唤醒（不被慢任务阻塞）→ 用 `task_cancel` 放弃低价值慢任务 →
+/// 基于快任务结论动态追加后续子任务并完成 → 所有槽位归零、无孤儿。
+#[tokio::test]
+async fn dynamic_exploration_scenario_c_background_wait_any_cancel_and_followup() {
+    use crate::subagent::DelegateTaskTool;
+
+    let (_release_tx, release_rx) = tokio::sync::watch::channel(false);
+    let slow_entered = Arc::new(AtomicBool::new(false));
+    let model: Arc<dyn ModelBackend> = Arc::new(GoalRoutedBackend {
+        in_flight: Arc::new(0.into()),
+        peak: Arc::new(0.into()),
+        slow_entered: slow_entered.clone(),
+        slow_release: release_rx,
+        fast_completed: Arc::new(0.into()),
+    });
+    let (coord, tasks, _child_backend) =
+        setup_with_full(model, ToolRegistry::new(), |c| c.with_max_concurrent_delegations(2)).await;
+
+    let reg = astra_tools::task_tools::register(
+        ToolRegistry::new().register(DelegateTaskTool::new(Arc::clone(&coord))),
+        Arc::clone(&tasks),
+    );
+    let delegate_tool = reg.get("delegate_task").unwrap();
+    let wait_tool = reg.get("task_wait").unwrap();
+    let cancel_tool = reg.get("task_cancel").unwrap();
+
+    let parent = CancellationToken::new();
+    let mut call_ctx = ctx(&parent, AutoBridge(Decision::Allow));
+    call_ctx.run_id = Some("run_scenario_c".into());
+
+    // 1) 非阻塞启动两个探测方向：方向 A 永远挂起，方向 B 立即产出关键线索。
+    let out_a = delegate_tool
+        .call(
+            serde_json::json!({
+                "goal": "[HANG] 方向 A：耗时探测",
+                "background": true
+            }),
+            &call_ctx,
+        )
+        .await
+        .unwrap();
+    let out_b = delegate_tool
+        .call(
+            serde_json::json!({
+                "goal": "方向 B：命中核心线索",
+                "background": true
+            }),
+            &call_ctx,
+        )
+        .await
+        .unwrap();
+    assert!(out_a.content.contains("running in background"));
+    assert!(out_b.content.contains("running in background"));
+
+    let parse_task_id = |s: &str| -> String {
+        s.split("subtask ")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .expect("task_id in background reply")
+            .to_string()
+    };
+    let id_a = parse_task_id(&out_a.content);
+    let id_b = parse_task_id(&out_b.content);
+    wait_entered(&slow_entered).await;
+
+    // 2) task_wait(mode="any") 在方向 B 完成时立即唤醒，方向 A 仍在运行。
+    let wait_out = tokio::time::timeout(
+        Duration::from_secs(5),
+        wait_tool.call(
+            serde_json::json!({
+                "task_ids": [id_a.clone(), id_b.clone()],
+                "mode": "any",
+                "timeout_secs": 10
+            }),
+            &call_ctx,
+        ),
+    )
+    .await
+    .expect("task_wait(any) must wake immediately on fast probe")
+    .unwrap();
+    assert!(wait_out.content.contains("1 terminal, 1 still running"), "got: {}", wait_out.content);
+    assert!(wait_out.content.contains("完成:方向 B：命中核心线索"));
+    assert!(wait_out.content.contains(&id_a));
+
+    // 3) 放弃低价值慢方向 A，并等待它收敛到 Cancelled。
+    cancel_tool
+        .call(serde_json::json!({ "task_id": id_a.clone() }), &call_ctx)
+        .await
+        .unwrap();
+    let cancelled_status = tasks
+        .wait_terminal(
+            &astra_task::TaskId(id_a.clone()),
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(cancelled_status, TaskStatus::Cancelled);
+
+    // 4) 基于方向 B 的线索动态追加后续子任务。
+    let followup = delegate_tool
+        .call(
+            serde_json::json!({
+                "goal": "深入验证方向 B 线索",
+                "background": false
+            }),
+            &call_ctx,
+        )
+        .await
+        .unwrap();
+    assert!(followup.content.contains("completed"));
+    assert!(followup.content.contains("完成:深入验证方向 B 线索"));
+
+    // 5) 零槽位泄漏、全部任务处于预期终态。
+    assert_eq!(coord.available_delegation_slots(), 2, "zero slot leak");
+    assert_eq!(tasks.list().await.len(), 3);
+}
+
+/// 排队中的后台子任务被 `task_cancel` 取消时，应立即收敛到 Cancelled 且不泄漏槽位。
+#[tokio::test]
+async fn background_queued_child_cancelled_via_task_cancel_leaves_zero_slot_leak() {
+    let (_release_tx, release_rx) = tokio::sync::watch::channel(false);
+    let slow_entered = Arc::new(AtomicBool::new(false));
+    let model: Arc<dyn ModelBackend> = Arc::new(GoalRoutedBackend {
+        in_flight: Arc::new(0.into()),
+        peak: Arc::new(0.into()),
+        slow_entered: slow_entered.clone(),
+        slow_release: release_rx,
+        fast_completed: Arc::new(0.into()),
+    });
+    let (coord, tasks, _child_backend) =
+        setup_with_full(model, ToolRegistry::new(), |c| c.with_max_concurrent_delegations(1)).await;
+
+    let parent = CancellationToken::new();
+    let call_ctx = ctx(&parent, AutoBridge(Decision::Allow));
+
+    // First background child occupies the sole slot.
+    let h1 = coord
+        .delegate_async(request("[HANG] holder"), &call_ctx, "run_q")
+        .await
+        .unwrap();
+    wait_entered(&slow_entered).await;
+
+    // Second background child is adopted immediately and queues for the slot.
+    let h2 = coord
+        .delegate_async(request("queued_child"), &call_ctx, "run_q")
+        .await
+        .unwrap();
+    assert_eq!(tasks.status(&h2.task_id).await.unwrap(), TaskStatus::Running);
+
+    // Cancel the queued child before it ever acquires a slot.
+    tasks.cancel(&h2.task_id).await.unwrap();
+    assert_eq!(
+        tasks
+            .wait_terminal(&h2.task_id, Some(Duration::from_secs(5)), None)
+            .await
+            .unwrap(),
+        TaskStatus::Cancelled
+    );
+
+    // Cancel the slot holder too; slots return to full capacity.
+    tasks.cancel(&h1.task_id).await.unwrap();
+    assert_eq!(
+        tasks
+            .wait_terminal(&h1.task_id, Some(Duration::from_secs(5)), None)
+            .await
+            .unwrap(),
+        TaskStatus::Cancelled
+    );
+    for _ in 0..100 {
+        if coord.available_delegation_slots() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(coord.available_delegation_slots(), 1, "zero slot leak");
+}
+
+/// 父 Run 正常完成退出时，尚未结束的后台子 Run 必须被 `run_scope_cancel` 自动取消并收口，
+/// 不留孤儿、不泄漏并发槽位，同时不污染调用方外部传入的 `cancel` token。
+#[tokio::test]
+async fn parent_run_normal_completion_cancels_lingering_background_children_without_orphans() {
+    use crate::run::{self, RunConfig};
+    use crate::subagent::DelegateTaskTool;
+    use astra_events::Envelope;
+    use astra_model::{ChatMessage, MessageContent, Role};
+    use astra_tools::tool::ToolCall;
+
+    let entered = Arc::new(AtomicBool::new(false));
+    let global_slots = Arc::new(tokio::sync::Semaphore::new(2));
+    let (coord, tasks, _child_backend) = setup_with_full(
+        Arc::new(GatedHangBackend::new(entered.clone())),
+        ToolRegistry::new(),
+        |c| {
+            c.with_max_concurrent_delegations(2)
+                .with_global_delegation_slots(global_slots.clone())
+        },
+    )
+    .await;
+
+    // Parent Turn 1 launches a background child that hangs forever;
+    // Parent Turn 2 finishes immediately without waiting for or cancelling it.
+    let parent_model = Arc::new(MockBackend::new(vec![
+        vec![Delta::ToolCalls {
+            calls: vec![ToolCall {
+                id: "parent_bg_1".into(),
+                call_id: None,
+                name: DELEGATE_TOOL_NAME.into(),
+                arguments: serde_json::json!({
+                    "goal": "遗留后台子任务",
+                    "background": true
+                }),
+            }],
+        }],
+        text_turn("父任务已完成，先收工"),
+    ]));
+    let parent_registry = ToolRegistry::new().register(DelegateTaskTool::new(Arc::clone(&coord)));
+    let mut parent_cfg = RunConfig::new("sess_test", "parent");
+    parent_cfg.policy = ToolPolicy {
+        allowed_readonly: vec![DELEGATE_TOOL_NAME.into()],
+        confirm_tools: vec![],
+    };
+
+    let (event_tx, _event_rx) = tokio::sync::mpsc::channel::<Envelope>(64);
+    let outer_cancel = CancellationToken::new();
+    let res = run::execute(
+        parent_model,
+        parent_registry,
+        parent_cfg,
+        None,
+        Arc::new(AutoBridge(Decision::Allow)),
+        vec![ChatMessage {
+            role: Role::User,
+            content: vec![MessageContent::text("启动后台探测然后结束")],
+        }],
+        event_tx,
+        outer_cancel.clone(),
+    )
+    .await;
+    assert!(res.is_ok(), "parent run must complete normally: {res:?}");
+    assert!(
+        !outer_cancel.is_cancelled(),
+        "normal parent completion must NOT cancel caller's outer CancellationToken"
+    );
+
+    // Wait briefly for the orphan background child to observe run_scope_cancel
+    // and settle to Cancelled + release both session and global slots.
+    let views = tasks.list().await;
+    assert_eq!(views.len(), 1);
+    let bg_id = views[0].id.clone();
+    let final_status = tasks
+        .wait_terminal(&bg_id, Some(Duration::from_secs(5)), None)
+        .await
+        .expect("orphan background child must settle promptly");
+    assert_eq!(
+        final_status,
+        TaskStatus::Cancelled,
+        "lingering background child must be cancelled when parent Run exits"
+    );
+
+    for _ in 0..100 {
+        if coord.available_delegation_slots() == 2
+            && coord.available_global_delegation_slots() == Some(2)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(coord.available_delegation_slots(), 2);
+    assert_eq!(coord.available_global_delegation_slots(), Some(2));
+}
+

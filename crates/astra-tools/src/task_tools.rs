@@ -851,7 +851,7 @@ mod tests {
     }
 
     #[test]
-    fn register_adds_three_tools() {
+    fn register_adds_task_tools() {
         let mgr = Arc::new(TaskManager::new(16, None));
         let reg = register(crate::tool::ToolRegistry::new(), mgr);
         let defs = reg.definitions();
@@ -859,6 +859,7 @@ mod tests {
         assert!(names.contains(&"task_status"));
         assert!(names.contains(&"task_result"));
         assert!(names.contains(&"task_cancel"));
+        assert!(names.contains(&"task_wait"));
     }
 
     /// In-memory asset store: persists every TemporaryUrl to a Stored ref
@@ -1202,5 +1203,146 @@ mod tests {
         assert!(out.content.contains("was not inlined"));
         assert!(out.content.contains("pixel budget"));
         assert_eq!(out.artifacts.len(), 1);
+    }
+
+    // ===== Phase 4: task_wait =====
+
+    #[tokio::test]
+    async fn task_wait_any_returns_first_completed_and_lists_running_siblings() {
+        let mgr = manager().await;
+        let fast = mgr
+            .start(StartRequest {
+                run_id: "run_1".into(),
+                source: TaskSource::Internal {
+                    name: "sleep_30:fast-hit".into(),
+                },
+            })
+            .await
+            .expect("start fast");
+        let slow = mgr
+            .start(StartRequest {
+                run_id: "run_1".into(),
+                source: TaskSource::Internal {
+                    name: "sleep_10000:slow".into(),
+                },
+            })
+            .await
+            .expect("start slow");
+
+        let tool = TaskWaitTool {
+            manager: Arc::clone(&mgr),
+        };
+        let out = tool
+            .call(
+                json!({
+                    "task_ids": [slow.id.0, fast.id.0],
+                    "mode": "any",
+                    "timeout_secs": 5
+                }),
+                &ctx(),
+            )
+            .await
+            .expect("task_wait any");
+
+        assert!(out.content.contains("task_wait (any) settled"), "got: {}", out.content);
+        assert!(out.content.contains("fast-hit"), "got: {}", out.content);
+        assert!(out.content.contains("still running:"), "got: {}", out.content);
+        assert!(out.content.contains(&slow.id.0), "got: {}", out.content);
+        assert_eq!(mgr.status(&slow.id).await.unwrap(), TaskStatus::Running);
+        let _ = mgr.cancel(&slow.id).await;
+    }
+
+    #[tokio::test]
+    async fn task_wait_all_waits_for_all_tasks_to_settle() {
+        let mgr = manager().await;
+        let t1 = mgr
+            .start(StartRequest {
+                run_id: "run_1".into(),
+                source: TaskSource::Internal {
+                    name: "sleep_20:res-one".into(),
+                },
+            })
+            .await
+            .expect("start t1");
+        let t2 = mgr
+            .start(StartRequest {
+                run_id: "run_1".into(),
+                source: TaskSource::Internal {
+                    name: "sleep_40:res-two".into(),
+                },
+            })
+            .await
+            .expect("start t2");
+
+        let tool = TaskWaitTool {
+            manager: Arc::clone(&mgr),
+        };
+        let out = tool
+            .call(
+                json!({
+                    "task_ids": [t1.id.0, t2.id.0],
+                    "mode": "all",
+                    "timeout_secs": 5
+                }),
+                &ctx(),
+            )
+            .await
+            .expect("task_wait all");
+
+        assert!(out.content.contains("task_wait (all) settled — 2 terminal, 0 still running"), "got: {}", out.content);
+        assert!(out.content.contains("res-one"));
+        assert!(out.content.contains("res-two"));
+    }
+
+    #[tokio::test]
+    async fn task_wait_timeout_returns_ok_with_running_status_without_cancelling() {
+        let mgr = manager().await;
+        let slow = mgr
+            .start(StartRequest {
+                run_id: "run_1".into(),
+                source: TaskSource::Internal {
+                    name: "sleep_10000:never".into(),
+                },
+            })
+            .await
+            .expect("start slow");
+
+        let tool = TaskWaitTool {
+            manager: Arc::clone(&mgr),
+        };
+        let mut short_ctx = ctx();
+        short_ctx.deadline = Some(tokio::time::Instant::now() + Duration::from_millis(80));
+        let out = tool
+            .call(
+                json!({
+                    "task_ids": [slow.id.0],
+                    "mode": "any",
+                    "timeout_secs": 30
+                }),
+                &short_ctx,
+            )
+            .await
+            .expect("timeout should return Ok with current status");
+
+        assert!(out.content.contains("timed out"), "got: {}", out.content);
+        assert!(out.content.contains("still running:"), "got: {}", out.content);
+        assert_eq!(mgr.status(&slow.id).await.unwrap(), TaskStatus::Running);
+        let _ = mgr.cancel(&slow.id).await;
+    }
+
+    #[tokio::test]
+    async fn task_wait_rejects_invalid_args_and_unknown_ids() {
+        let mgr = manager().await;
+        let tool = TaskWaitTool { manager: mgr };
+        assert!(tool.call(json!({}), &ctx()).await.is_err());
+        assert!(tool.call(json!({ "task_ids": [] }), &ctx()).await.is_err());
+        assert!(tool
+            .call(json!({ "task_ids": ["task_1"], "mode": "bogus" }), &ctx())
+            .await
+            .is_err());
+        assert!(tool
+            .call(json!({ "task_ids": ["task_missing"] }), &ctx())
+            .await
+            .is_err());
     }
 }

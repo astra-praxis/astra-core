@@ -119,6 +119,17 @@ pub struct DelegationOutcome {
     pub truncated: bool,
 }
 
+/// Immediate handle returned by [`DelegationCoordinator::delegate_async`]
+/// (Phase 4 non-blocking delegation). The child Run is already adopted into
+/// [`TaskManager`] and executing (or queued for a delegation slot) in the
+/// background.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DelegationHandle {
+    pub task_id: TaskId,
+    pub child_run_id: String,
+    pub status: TaskStatus,
+}
+
 // ===== ChildRunBackend: execution truth for delegated child Runs =====
 
 /// Lightweight live-activity snapshot for one delegated child Run (v1.5
@@ -728,6 +739,281 @@ impl DelegationCoordinator {
             .await
     }
 
+    /// Submit one delegated child Run without blocking for its completion
+    /// (Phase 4 dynamic collaboration).
+    ///
+    /// - Validates `request` and checks `ctx.cancelled` upfront (zero residue).
+    /// - Registers the `ChildRunBackend` cell and adopts the task into
+    ///   `TaskManager` synchronously before returning so `task_wait`,
+    ///   `task_status`, `task_result`, and `task_cancel` see it immediately.
+    /// - Spawns a background task that acquires `(session_slot, global_slot)`
+    ///   in the same deadlock-free order as `delegate`, executes `run::execute`,
+    ///   and mirrors the terminal state + result back into `TaskManager`.
+    /// - Cancellation propagates both from `ctx.cancelled` (parent cancel,
+    ///   deadline, or Run exit) and from `task_cancel(task_id)`.
+    pub async fn delegate_async(
+        self: &Arc<Self>,
+        request: DelegationRequest,
+        ctx: &ToolContext,
+        parent_run_id: &str,
+    ) -> Result<DelegationHandle> {
+        self.validate(&request)?;
+        if ctx.cancelled.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+
+        let config = self.build_child_config(&request, parent_run_id, ctx.remaining_time());
+        let child_run_id = config.run_id.clone();
+        let child_registry = self.child_registry();
+        let child_token = ctx.cancelled.child_token();
+
+        self.child_backend
+            .register(&child_run_id, child_token.clone())
+            .await;
+        let view = match self
+            .tasks
+            .adopt(
+                parent_run_id.to_string(),
+                TaskSource::Subagent {
+                    parent_run_id: parent_run_id.to_string(),
+                },
+                TaskHandle {
+                    kind: SUBAGENT_BACKEND_KIND.to_string(),
+                    external_id: child_run_id.clone(),
+                },
+            )
+            .await
+        {
+            Ok(view) => view,
+            Err(e) => {
+                self.child_backend.remove(&child_run_id).await;
+                return Err(e);
+            }
+        };
+
+        let coord = Arc::clone(self);
+        let view_id = view.id.clone();
+        let child_run_id_task = child_run_id.clone();
+        let parent_run_id_owned = parent_run_id.to_string();
+        let project_root = ctx.project_root.clone();
+        let deadline = ctx.deadline;
+        let parent_tool_call_id = ctx.tool_call_id.clone();
+        let bridge = Arc::new(ChildPermissionBridge {
+            inner: ctx.bridge.clone(),
+            parent_run_id: parent_run_id_owned,
+            child_run_id: child_run_id.clone(),
+            parent_tool_call_id: parent_tool_call_id.clone(),
+        });
+        let messages = vec![ChatMessage {
+            role: Role::User,
+            content: vec![MessageContent::text(request.goal)],
+        }];
+
+        tokio::spawn(async move {
+            let finish_and_mirror = |coord: &Arc<DelegationCoordinator>,
+                                     child_run_id: &str,
+                                     view_id: &TaskId,
+                                     status: TaskStatus,
+                                     task_result: TaskResult| {
+                let coord = Arc::clone(coord);
+                let child_run_id = child_run_id.to_string();
+                let view_id = view_id.clone();
+                async move {
+                    coord
+                        .child_backend
+                        .finish(&child_run_id, status, task_result)
+                        .await;
+                    match coord.tasks.refresh(&view_id).await {
+                        Ok(_) => {
+                            coord.child_backend.mark_mirrored(&child_run_id).await;
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                task = %view_id.0,
+                                child_run = %child_run_id,
+                                "astra-runtime: failed to mirror async delegation terminal phase: {e}"
+                            );
+                        }
+                    }
+                }
+            };
+
+            // Dual-layer concurrency gate (session -> global), honoring
+            // child_token (covers both parent cancel/exit and task_cancel)
+            // and parent deadline.
+            let session_slot = tokio::select! {
+                biased;
+                _ = child_token.cancelled() => {
+                    finish_and_mirror(
+                        &coord,
+                        &child_run_id_task,
+                        &view_id,
+                        TaskStatus::Cancelled,
+                        TaskResult::failed("child run cancelled while queued for delegation slot"),
+                    ).await;
+                    return;
+                }
+                _ = async {
+                    match deadline {
+                        Some(dl) => tokio::time::sleep_until(dl).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    finish_and_mirror(
+                        &coord,
+                        &child_run_id_task,
+                        &view_id,
+                        TaskStatus::Cancelled,
+                        TaskResult::failed("child run timed out waiting for delegation slot"),
+                    ).await;
+                    return;
+                }
+                slot = coord.delegation_slots.clone().acquire_owned() => match slot {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        finish_and_mirror(
+                            &coord,
+                            &child_run_id_task,
+                            &view_id,
+                            TaskStatus::Failed,
+                            TaskResult::failed("delegate_task: delegation semaphore closed"),
+                        ).await;
+                        return;
+                    }
+                }
+            };
+
+            let global_slot = if let Some(global) = &coord.global_delegation_slots {
+                let permit = tokio::select! {
+                    biased;
+                    _ = child_token.cancelled() => {
+                        finish_and_mirror(
+                            &coord,
+                            &child_run_id_task,
+                            &view_id,
+                            TaskStatus::Cancelled,
+                            TaskResult::failed("child run cancelled while queued for global delegation slot"),
+                        ).await;
+                        return;
+                    }
+                    _ = async {
+                        match deadline {
+                            Some(dl) => tokio::time::sleep_until(dl).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        finish_and_mirror(
+                            &coord,
+                            &child_run_id_task,
+                            &view_id,
+                            TaskStatus::Cancelled,
+                            TaskResult::failed("child run timed out waiting for global delegation slot"),
+                        ).await;
+                        return;
+                    }
+                    slot = global.clone().acquire_owned() => match slot {
+                        Ok(permit) => permit,
+                        Err(_) => {
+                            finish_and_mirror(
+                                &coord,
+                                &child_run_id_task,
+                                &view_id,
+                                TaskStatus::Failed,
+                                TaskResult::failed("delegate_task: global delegation semaphore closed"),
+                            ).await;
+                            return;
+                        }
+                    }
+                };
+                Some(permit)
+            } else {
+                None
+            };
+            let _slots = (session_slot, global_slot);
+
+            let (event_tx, mut event_rx) = mpsc::channel::<crate::Envelope>(256);
+            {
+                let observer_backend = Arc::clone(&coord.child_backend);
+                let observer_session = coord.session_id.clone();
+                let observer_child = child_run_id_task.clone();
+                let observer_call = parent_tool_call_id;
+                tokio::spawn(async move {
+                    while let Some(env) = event_rx.recv().await {
+                        let (status, last_tool) = match &env.event {
+                            crate::RunEvent::StatusChanged { status } => {
+                                (run_status_name(*status), None)
+                            }
+                            crate::RunEvent::ToolCallStarted {
+                                tool_name,
+                                args_summary,
+                                ..
+                            } => {
+                                let mut summary = args_summary.as_str();
+                                if summary.len() > ACTIVITY_SUMMARY_MAX_BYTES {
+                                    while !summary.is_char_boundary(ACTIVITY_SUMMARY_MAX_BYTES) {
+                                        summary = &summary[..summary.len() - 1];
+                                    }
+                                    summary = &summary[..ACTIVITY_SUMMARY_MAX_BYTES];
+                                }
+                                ("executing_tool", Some(format!("{tool_name} · {summary}")))
+                            }
+                            _ => continue,
+                        };
+                        let prev = observer_backend.activity(&observer_child).await;
+                        observer_backend
+                            .set_activity(
+                                &observer_child,
+                                ChildActivity {
+                                    child_run_id: observer_child.clone(),
+                                    session_id: observer_session.clone(),
+                                    status: status.to_string(),
+                                    last_tool: last_tool.or(prev.and_then(|p| p.last_tool)),
+                                    parent_tool_call_id: observer_call.clone(),
+                                    updated_at_ms: unix_ms(),
+                                },
+                            )
+                            .await;
+                    }
+                });
+            }
+
+            let result = run::execute(
+                Arc::clone(&coord.backend),
+                child_registry,
+                config,
+                project_root,
+                bridge,
+                messages,
+                event_tx,
+                child_token,
+            )
+            .await;
+
+            let (status, task_result) = match result {
+                Ok(messages) => (
+                    TaskStatus::Completed,
+                    TaskResult::ok(last_assistant_text(&messages).unwrap_or_default()),
+                ),
+                Err(Error::Cancelled) => (
+                    TaskStatus::Cancelled,
+                    TaskResult::failed("child run cancelled".to_string()),
+                ),
+                Err(Error::RunDeadlineExceeded { max_runtime_secs }) => (
+                    TaskStatus::Cancelled,
+                    TaskResult::failed(format!("child run timed out after {max_runtime_secs}s")),
+                ),
+                Err(e) => (TaskStatus::Failed, TaskResult::failed(e.to_string())),
+            };
+            finish_and_mirror(&coord, &child_run_id_task, &view_id, status, task_result).await;
+        });
+
+        Ok(DelegationHandle {
+            task_id: view.id,
+            child_run_id,
+            status: TaskStatus::Running,
+        })
+    }
+
     pub(crate) async fn delegate_internal(
         &self,
         request: DelegationRequest,
@@ -1123,17 +1409,16 @@ impl AgentTool for DelegateTaskTool {
     }
 
     fn description(&self) -> &str {
-        "Delegate one self-contained subtask to a fresh child agent run and \
-         wait for its result. The child gets its own context and cannot spawn \
-         further delegations. Use for a bounded piece of work that is clearer \
-         to complete in an isolated context (e.g. a focused investigation or \
-         a self-contained draft). The goal must contain every fact the child \
-         needs — the current conversation is NOT forwarded. Multiple \
-         delegations may run in parallel up to a host-set bound; when the \
-         bound is reached further calls queue until a slot frees up. The \
-         child's final answer \
-         (bounded) is returned here; the full result stays queryable via \
-         task_result with the returned task_id"
+        "Delegate one self-contained subtask to a fresh child agent run. By \
+         default (background=false) this waits synchronously for the child's \
+         bounded final answer (full result stays queryable via task_result). \
+         Set background=true for dynamic collaboration: starts the child run \
+         in the background and returns its task_id immediately so you can \
+         coordinate multiple probes with task_wait (mode='any' or 'all'), \
+         inspect results, spawn follow-up tasks, retry, or abandon unneeded \
+         subtasks with task_cancel. The child gets its own context and cannot \
+         spawn further delegations. The goal must contain every fact the child \
+         needs — the current conversation is NOT forwarded."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -1168,6 +1453,14 @@ impl AgentTool for DelegateTaskTool {
                     "description": "Optional wall-clock ceiling in seconds \
                                     (clamped to the host cap and the parent \
                                     run's remaining time)"
+                },
+                "background": {
+                    "type": "boolean",
+                    "description": "When true, start the child run in the \
+                                    background and return its task_id immediately \
+                                    without blocking (use task_wait / task_status / \
+                                    task_result / task_cancel to manage it). \
+                                    Default false (synchronous)."
                 }
             }
         })
@@ -1185,6 +1478,10 @@ impl AgentTool for DelegateTaskTool {
             .get("goal")
             .and_then(|v| v.as_str())
             .ok_or_else(|| Error::tool(DELEGATE_TOOL_NAME, "missing goal (string)"))?;
+        let background = args
+            .get("background")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let request = DelegationRequest {
             goal: goal.to_string(),
             instructions: args
@@ -1197,6 +1494,20 @@ impl AgentTool for DelegateTaskTool {
                 .map(|v| v as u32),
             timeout_secs: args.get("timeout_secs").and_then(|v| v.as_u64()),
         };
+
+        if background {
+            let handle = self
+                .coordinator
+                .delegate_async(request, ctx, &parent_run_id)
+                .await?;
+            let message = format!(
+                "subtask {} (run {}): running in background\n\
+                 Use task_wait to wait for completion, task_status to inspect progress, \
+                 task_result to fetch the final output, or task_cancel to abandon it.",
+                handle.task_id.0, handle.child_run_id
+            );
+            return Ok(crate::tool::ToolOutput::from(message));
+        }
 
         let outcome = self
             .coordinator

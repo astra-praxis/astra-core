@@ -1070,3 +1070,154 @@ async fn wait_terminal_returns_not_found_for_unknown_or_out_of_scope_task() {
     scope.set(Some("user-a".into()));
     let _ = mgr.cancel(&view.id).await;
 }
+
+// ===== Phase 4：TaskManager::wait_any / wait_all =====
+
+#[tokio::test]
+async fn wait_any_wakes_on_first_terminal_while_sibling_keeps_running() {
+    let mgr = Arc::new(
+        TaskManager::new(DEFAULT_MAX_TASKS, None).with_backend(Arc::new(LocalBackend::default())),
+    );
+    let slow = mgr
+        .start(internal_req("sleep_10000:slow"))
+        .await
+        .expect("start slow");
+    let fast = mgr
+        .start(internal_req("sleep_10000:fast"))
+        .await
+        .expect("start fast");
+
+    let waiter = tokio::spawn({
+        let mgr = Arc::clone(&mgr);
+        let ids = vec![slow.id.clone(), fast.id.clone()];
+        async move { mgr.wait_any(&ids, Some(Duration::from_secs(5)), None).await }
+    });
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    mgr.cancel(&fast.id).await.expect("cancel fast");
+
+    let settled = waiter.await.expect("join").expect("wait_any");
+    assert_eq!(settled, vec![(fast.id.clone(), TaskStatus::Cancelled)]);
+    assert_eq!(
+        mgr.status(&slow.id).await.unwrap(),
+        TaskStatus::Running,
+        "sibling task must remain running when wait_any wakes"
+    );
+    let _ = mgr.cancel(&slow.id).await;
+}
+
+#[tokio::test]
+async fn wait_any_returns_immediately_for_already_terminal_and_deduplicates() {
+    let mgr =
+        TaskManager::new(DEFAULT_MAX_TASKS, None).with_backend(Arc::new(LocalBackend::default()));
+    let done = mgr
+        .start(internal_req("sleep_5:done"))
+        .await
+        .expect("start done");
+    let running = mgr
+        .start(internal_req("sleep_10000:running"))
+        .await
+        .expect("start running");
+    assert_eq!(
+        wait_terminal(&mgr, &done.id, 2000).await,
+        TaskStatus::Completed
+    );
+
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    cancelled.cancel();
+    let settled = mgr
+        .wait_any(
+            &[running.id.clone(), done.id.clone(), done.id.clone()],
+            Some(Duration::ZERO),
+            Some(&cancelled),
+        )
+        .await
+        .expect("already terminal must return immediately");
+    assert_eq!(settled, vec![(done.id.clone(), TaskStatus::Completed)]);
+    let _ = mgr.cancel(&running.id).await;
+}
+
+#[tokio::test]
+async fn wait_any_timeout_cancel_and_validation_errors() {
+    let mgr =
+        TaskManager::new(DEFAULT_MAX_TASKS, None).with_backend(Arc::new(LocalBackend::default()));
+    // Empty ids -> error.
+    assert!(mgr.wait_any(&[], Some(Duration::from_secs(1)), None).await.is_err());
+    // Unknown id -> NotFound.
+    assert!(matches!(
+        mgr.wait_any(&[TaskId("task_missing".into())], Some(Duration::from_secs(1)), None).await,
+        Err(Error::NotFound(_))
+    ));
+
+    let v1 = mgr
+        .start(internal_req("sleep_10000:a"))
+        .await
+        .expect("start a");
+    // Timeout leaves task running.
+    let err = mgr
+        .wait_any(&[v1.id.clone()], Some(Duration::from_millis(40)), None)
+        .await
+        .expect_err("must time out");
+    assert!(err.to_string().contains("timed out"));
+    assert_eq!(mgr.status(&v1.id).await.unwrap(), TaskStatus::Running);
+
+    // Cancelled token leaves task running.
+    let token = tokio_util::sync::CancellationToken::new();
+    token.cancel();
+    let err = mgr
+        .wait_any(&[v1.id.clone()], Some(Duration::from_secs(5)), Some(&token))
+        .await
+        .expect_err("must cancel wait");
+    assert!(matches!(err, Error::Cancelled));
+    assert_eq!(mgr.status(&v1.id).await.unwrap(), TaskStatus::Running);
+    let _ = mgr.cancel(&v1.id).await;
+}
+
+#[tokio::test]
+async fn wait_all_waits_for_every_task_in_order_and_honors_shared_timeout() {
+    let mgr = Arc::new(
+        TaskManager::new(DEFAULT_MAX_TASKS, None).with_backend(Arc::new(LocalBackend::default())),
+    );
+    let a = mgr
+        .start(internal_req("sleep_10000:a"))
+        .await
+        .expect("start a");
+    let b = mgr
+        .start(internal_req("sleep_10000:b"))
+        .await
+        .expect("start b");
+
+    let waiter = tokio::spawn({
+        let mgr = Arc::clone(&mgr);
+        let ids = vec![a.id.clone(), b.id.clone()];
+        async move { mgr.wait_all(&ids, Some(Duration::from_secs(5)), None).await }
+    });
+
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    mgr.cancel(&b.id).await.expect("cancel b first");
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    mgr.cancel(&a.id).await.expect("cancel a second");
+
+    let settled = waiter.await.expect("join").expect("wait_all");
+    assert_eq!(
+        settled,
+        vec![
+            (a.id.clone(), TaskStatus::Cancelled),
+            (b.id.clone(), TaskStatus::Cancelled),
+        ]
+    );
+
+    // Shared timeout when one task stays running.
+    let c = mgr
+        .start(internal_req("sleep_10000:c"))
+        .await
+        .expect("start c");
+    let err = mgr
+        .wait_all(&[a.id.clone(), c.id.clone()], Some(Duration::from_millis(40)), None)
+        .await
+        .expect_err("must time out");
+    assert!(err.to_string().contains("timed out"));
+    assert_eq!(mgr.status(&c.id).await.unwrap(), TaskStatus::Running);
+    let _ = mgr.cancel(&c.id).await;
+}
+

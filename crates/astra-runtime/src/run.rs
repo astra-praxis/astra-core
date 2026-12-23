@@ -407,7 +407,7 @@ pub(crate) async fn execute_outcome(
     let ctx = ToolContext {
         project_root,
         bridge,
-        cancelled: run_scope_cancel,
+        cancelled: run_scope_cancel.clone(),
         deadline,
         run_id: Some(config.run_id.clone()),
         tool_call_id: None,
@@ -486,11 +486,16 @@ pub(crate) async fn execute_outcome(
         &mut messages,
         &event_tx,
         &ctx,
-        &cancel,
+        &run_scope_cancel,
         deadline,
         record_session.as_mut(),
     )
     .await;
+
+    if matches!(&result, Err(Error::RunDeadlineExceeded { .. })) {
+        // Preserve contract: deadline expiry also signals the caller's outer token.
+        cancel.cancel();
+    }
 
     if matches!(&result, Err(Error::Cancelled)) {
         // Close every admitted tool call without claiming its side effects did not occur.
