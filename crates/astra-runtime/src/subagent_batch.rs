@@ -468,7 +468,7 @@ impl ChildRunBackend {
                 .iter()
                 .rev()
                 .filter_map(|id| guard.groups.get(id))
-                .filter(|g| session_id.map_or(true, |sid| g.session_id == sid))
+                .filter(|g| session_id.is_none_or(|sid| g.session_id == sid))
                 .map(TaskGroupState::to_snapshot_without_activity)
                 .collect()
         };

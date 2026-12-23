@@ -5,7 +5,7 @@
 //! 2. Subagent multi-outcome execution (Completed / Failed / Cancelled /
 //!    parent deadline aborting uncooperative tool) + SessionAllowList
 //!    inheritance and live revocation.
-//! 3. >256 terminal tasks stress test: bounded in-memory terminal cache before
+//! 3. 256+ terminal tasks stress test: bounded in-memory terminal cache before
 //!    and after restart, older non-terminal task never missed, and evicted
 //!    historical terminal results still readable via SQLite read-through.
 

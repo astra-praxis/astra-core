@@ -1983,15 +1983,17 @@ async fn child_inherits_session_allow_precheck_within_scope_and_respects_revocat
         log2.lock().unwrap().is_empty(),
         "out-of-root call must not bypass confirmation"
     );
-    let seen2 = bridge2.seen.lock().unwrap();
-    assert_eq!(seen2.len(), 1, "out-of-root must reach permission bridge");
-    assert_eq!(seen2[0].tool_call_id, "c1");
-    assert_eq!(
-        seen2[0].origin,
-        astra_permission::PermissionOrigin::ChildRun
-    );
-    assert!(seen2[0].needs_bridge_event());
-    assert!(!seen2[0].is_in_tool());
+    {
+        let seen2 = bridge2.seen.lock().unwrap();
+        assert_eq!(seen2.len(), 1, "out-of-root must reach permission bridge");
+        assert_eq!(seen2[0].tool_call_id, "c1");
+        assert_eq!(
+            seen2[0].origin,
+            astra_permission::PermissionOrigin::ChildRun
+        );
+        assert!(seen2[0].needs_bridge_event());
+        assert!(!seen2[0].is_in_tool());
+    }
 
     // 3) Revoking the session allowlist immediately invalidates inherited
     //    authorization for subsequent child calls.

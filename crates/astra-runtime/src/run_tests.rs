@@ -4037,7 +4037,7 @@ mod hot_path_tests {
         assert_eq!(capped["exact"].as_str().unwrap(), exact_arg);
         let over_out = capped["over"].as_str().unwrap();
         assert!(over_out.starts_with(&exact_arg));
-        assert!(over_out.contains(&texts.arg_value_truncated()));
+        assert!(over_out.contains(texts.arg_value_truncated()));
     }
 
     /// Dynamic RuleProvider that revokes `read_file` once `revoked` flips to true.

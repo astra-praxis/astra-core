@@ -1172,7 +1172,11 @@ async fn wait_any_timeout_cancel_and_validation_errors() {
         .expect("start a");
     // Timeout leaves task running.
     let err = mgr
-        .wait_any(&[v1.id.clone()], Some(Duration::from_millis(40)), None)
+        .wait_any(
+            std::slice::from_ref(&v1.id),
+            Some(Duration::from_millis(40)),
+            None,
+        )
         .await
         .expect_err("must time out");
     assert!(err.to_string().contains("timed out"));
@@ -1182,7 +1186,11 @@ async fn wait_any_timeout_cancel_and_validation_errors() {
     let token = tokio_util::sync::CancellationToken::new();
     token.cancel();
     let err = mgr
-        .wait_any(&[v1.id.clone()], Some(Duration::from_secs(5)), Some(&token))
+        .wait_any(
+            std::slice::from_ref(&v1.id),
+            Some(Duration::from_secs(5)),
+            Some(&token),
+        )
         .await
         .expect_err("must cancel wait");
     assert!(matches!(err, Error::Cancelled));

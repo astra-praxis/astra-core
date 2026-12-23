@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-23T13:55:55+00:00",
+  "generated_at": "2026-12-23T14:03:37+00:00",
   "files": {
     "crates/astra-cli/src/args.rs": 156,
     "crates/astra-cli/src/checkpoints.rs": 142,
@@ -107,7 +107,7 @@
     "crates/astra-runtime/src/session_hub_tests.rs": 715,
     "crates/astra-runtime/src/subagent.rs": 1642,
     "crates/astra-runtime/src/subagent_batch.rs": 1503,
-    "crates/astra-runtime/src/subagent_tests.rs": 3993,
+    "crates/astra-runtime/src/subagent_tests.rs": 3995,
     "crates/astra-runtime/src/test_support.rs": 422,
     "crates/astra-runtime/src/thread.rs": 4217,
     "crates/astra-runtime/src/thread_store.rs": 472,
@@ -129,7 +129,7 @@
     "crates/astra-task/src/lib.rs": 47,
     "crates/astra-task/src/local_backend.rs": 152,
     "crates/astra-task/src/manager.rs": 1128,
-    "crates/astra-task/src/manager_tests.rs": 1243,
+    "crates/astra-task/src/manager_tests.rs": 1251,
     "crates/astra-task/src/store.rs": 79,
     "crates/astra-task/src/task.rs": 573,
     "crates/astra-tools/src/ask_tool.rs": 331,
