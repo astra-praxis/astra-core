@@ -2787,10 +2787,10 @@ async fn batch_bounded_concurrency_and_immediate_slot_refill_with_live_task_grou
     // Original submission order preserved.
     assert_eq!(out.items[0].label, "慢模块");
     assert!(out.items[0].summary.contains("[SLOW] module-0"));
-    for i in 1..5 {
-        assert_eq!(out.items[i].index, i);
-        assert!(out.items[i].ok);
-        assert!(out.items[i].summary.contains(&format!("module-{i}")));
+    for (i, item) in out.items.iter().enumerate().take(5).skip(1) {
+        assert_eq!(item.index, i);
+        assert!(item.ok);
+        assert!(item.summary.contains(&format!("module-{i}")));
     }
 
     // Terminal TaskGroup snapshot reflects 5/5 completed.
@@ -3230,8 +3230,8 @@ async fn batch_dependency_fan_in_scenario_b_injects_upstream_evidence_and_preser
     assert!(plan_prompt.contains("基于三项审计结果制定统一优化方案"));
     // Each upstream task_id is cited in the downstream prompt so the child can
     // fetch full details via `task_result`.
-    for i in 0..3 {
-        let tid = out.items[i].task_id.as_ref().unwrap();
+    for item in out.items.iter().take(3) {
+        let tid = item.task_id.as_ref().unwrap();
         assert!(
             plan_prompt.contains(&format!("task_id={}", tid.0)),
             "upstream task_id {} missing from downstream prompt",
