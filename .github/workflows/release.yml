@@ -28,7 +28,9 @@ jobs:
             target: aarch64-apple-darwin
             archive: astra-core-aarch64-apple-darwin.tar.gz
             packages: ""
-          - os: macos-latest
+          # macos-latest 是 arm64，x86 target 过去也要在 arm64 池排队（容量紧张时
+          # 15 分钟拿不到 runner 会被取消）；直接用 Intel runner 原生构建
+          - os: macos-15-intel
             target: x86_64-apple-darwin
             archive: astra-core-x86_64-apple-darwin.tar.gz
             packages: ""
