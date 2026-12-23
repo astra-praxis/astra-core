@@ -835,7 +835,8 @@ impl HubSession {
     /// tool must not be remembered (shell / paid generation) and the decision
     /// degrades to `AllowOnce`.
     fn allow_scope_for(&self, request: &PermissionRequest) -> Option<SessionAllowScope> {
-        if request.is_in_tool() || SESSION_ALLOW_DENIED_TOOLS.contains(&request.tool_name.as_str()) {
+        if request.is_in_tool() || SESSION_ALLOW_DENIED_TOOLS.contains(&request.tool_name.as_str())
+        {
             return None;
         }
         match (

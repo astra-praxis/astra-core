@@ -621,10 +621,7 @@ impl DelegationCoordinator {
     /// share one global concurrency budget while still honoring each
     /// coordinator's per-session cap (`with_max_concurrent_delegations`).
     /// Only the host calls this, never the model.
-    pub fn with_global_delegation_slots(
-        mut self,
-        slots: Arc<tokio::sync::Semaphore>,
-    ) -> Self {
+    pub fn with_global_delegation_slots(mut self, slots: Arc<tokio::sync::Semaphore>) -> Self {
         self.global_delegation_slots = Some(slots);
         self
     }

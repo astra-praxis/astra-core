@@ -1244,9 +1244,17 @@ mod tests {
             .await
             .expect("task_wait any");
 
-        assert!(out.content.contains("task_wait (any) settled"), "got: {}", out.content);
+        assert!(
+            out.content.contains("task_wait (any) settled"),
+            "got: {}",
+            out.content
+        );
         assert!(out.content.contains("fast-hit"), "got: {}", out.content);
-        assert!(out.content.contains("still running:"), "got: {}", out.content);
+        assert!(
+            out.content.contains("still running:"),
+            "got: {}",
+            out.content
+        );
         assert!(out.content.contains(&slow.id.0), "got: {}", out.content);
         assert_eq!(mgr.status(&slow.id).await.unwrap(), TaskStatus::Running);
         let _ = mgr.cancel(&slow.id).await;
@@ -1289,7 +1297,12 @@ mod tests {
             .await
             .expect("task_wait all");
 
-        assert!(out.content.contains("task_wait (all) settled — 2 terminal, 0 still running"), "got: {}", out.content);
+        assert!(
+            out.content
+                .contains("task_wait (all) settled — 2 terminal, 0 still running"),
+            "got: {}",
+            out.content
+        );
         assert!(out.content.contains("res-one"));
         assert!(out.content.contains("res-two"));
     }
@@ -1325,7 +1338,11 @@ mod tests {
             .expect("timeout should return Ok with current status");
 
         assert!(out.content.contains("timed out"), "got: {}", out.content);
-        assert!(out.content.contains("still running:"), "got: {}", out.content);
+        assert!(
+            out.content.contains("still running:"),
+            "got: {}",
+            out.content
+        );
         assert_eq!(mgr.status(&slow.id).await.unwrap(), TaskStatus::Running);
         let _ = mgr.cancel(&slow.id).await;
     }

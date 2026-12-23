@@ -837,7 +837,10 @@ async fn wait_terminal_wakes_when_task_reaches_terminal() {
     let waiter = tokio::spawn({
         let mgr = Arc::clone(&mgr);
         let id = view.id.clone();
-        async move { mgr.wait_terminal(&id, Some(Duration::from_secs(5)), None).await }
+        async move {
+            mgr.wait_terminal(&id, Some(Duration::from_secs(5)), None)
+                .await
+        }
     });
 
     tokio::time::sleep(Duration::from_millis(40)).await;
@@ -982,7 +985,10 @@ async fn wait_terminal_handles_rapid_consecutive_transitions() {
     let waiter = tokio::spawn({
         let mgr = Arc::clone(&mgr);
         let id = view.id.clone();
-        async move { mgr.wait_terminal(&id, Some(Duration::from_secs(5)), None).await }
+        async move {
+            mgr.wait_terminal(&id, Some(Duration::from_secs(5)), None)
+                .await
+        }
     });
 
     tokio::time::sleep(Duration::from_millis(30)).await;
@@ -1017,7 +1023,10 @@ async fn wait_terminal_reads_through_store_for_evicted_terminal_and_zero_cache()
     let waiter = tokio::spawn({
         let mgr = Arc::clone(&mgr);
         let id = v1.id.clone();
-        async move { mgr.wait_terminal(&id, Some(Duration::from_secs(5)), None).await }
+        async move {
+            mgr.wait_terminal(&id, Some(Duration::from_secs(5)), None)
+                .await
+        }
     });
     tokio::time::sleep(Duration::from_millis(30)).await;
     mgr.cancel(&v1.id).await.expect("cancel");
@@ -1142,10 +1151,18 @@ async fn wait_any_timeout_cancel_and_validation_errors() {
     let mgr =
         TaskManager::new(DEFAULT_MAX_TASKS, None).with_backend(Arc::new(LocalBackend::default()));
     // Empty ids -> error.
-    assert!(mgr.wait_any(&[], Some(Duration::from_secs(1)), None).await.is_err());
+    assert!(mgr
+        .wait_any(&[], Some(Duration::from_secs(1)), None)
+        .await
+        .is_err());
     // Unknown id -> NotFound.
     assert!(matches!(
-        mgr.wait_any(&[TaskId("task_missing".into())], Some(Duration::from_secs(1)), None).await,
+        mgr.wait_any(
+            &[TaskId("task_missing".into())],
+            Some(Duration::from_secs(1)),
+            None
+        )
+        .await,
         Err(Error::NotFound(_))
     ));
 
@@ -1213,11 +1230,14 @@ async fn wait_all_waits_for_every_task_in_order_and_honors_shared_timeout() {
         .await
         .expect("start c");
     let err = mgr
-        .wait_all(&[a.id.clone(), c.id.clone()], Some(Duration::from_millis(40)), None)
+        .wait_all(
+            &[a.id.clone(), c.id.clone()],
+            Some(Duration::from_millis(40)),
+            None,
+        )
         .await
         .expect_err("must time out");
     assert!(err.to_string().contains("timed out"));
     assert_eq!(mgr.status(&c.id).await.unwrap(), TaskStatus::Running);
     let _ = mgr.cancel(&c.id).await;
 }
-

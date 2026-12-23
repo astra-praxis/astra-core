@@ -642,7 +642,8 @@ fn build_augmented_request(
             candidate
         } else {
             // Defensive fallback: preserve the original goal untouched.
-            let max_prefix = goal_max_bytes.saturating_sub(HEADER.len() + SEPARATOR.len() + base.goal.len());
+            let max_prefix =
+                goal_max_bytes.saturating_sub(HEADER.len() + SEPARATOR.len() + base.goal.len());
             let clipped = clip_utf8_exact(&upstream_section, max_prefix);
             format!("{HEADER}{clipped}{SEPARATOR}{}", base.goal)
         }
@@ -1229,7 +1230,9 @@ impl DelegationCoordinator {
             .collect();
 
         let status = compute_group_status(total, completed, failed, cancelled);
-        self.child_backend.finish_task_group(&group_id, status).await;
+        self.child_backend
+            .finish_task_group(&group_id, status)
+            .await;
 
         Ok(BatchDelegationOutcome {
             group_id,
@@ -1386,15 +1389,12 @@ impl AgentTool for DelegateBatchTool {
 
         let mut tasks = Vec::with_capacity(raw_tasks.len());
         for (i, entry) in raw_tasks.iter().enumerate() {
-            let goal = entry
-                .get("goal")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| {
-                    Error::tool(
-                        DELEGATE_BATCH_TOOL_NAME,
-                        format!("tasks[{i}]: missing goal (string)"),
-                    )
-                })?;
+            let goal = entry.get("goal").and_then(|v| v.as_str()).ok_or_else(|| {
+                Error::tool(
+                    DELEGATE_BATCH_TOOL_NAME,
+                    format!("tasks[{i}]: missing goal (string)"),
+                )
+            })?;
             let depends_on = match entry.get("depends_on") {
                 None | Some(Value::Null) => Vec::new(),
                 Some(Value::Array(arr)) => {
@@ -1418,10 +1418,7 @@ impl AgentTool for DelegateBatchTool {
                 }
             };
             tasks.push(BatchDelegationItem {
-                id: entry
-                    .get("id")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string),
+                id: entry.get("id").and_then(|v| v.as_str()).map(str::to_string),
                 label: entry
                     .get("label")
                     .and_then(|v| v.as_str())

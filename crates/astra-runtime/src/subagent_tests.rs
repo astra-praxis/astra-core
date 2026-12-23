@@ -1322,7 +1322,9 @@ async fn child_in_tool_confirm_preserves_in_tool_origin_and_correlation() {
             astra_tools::ToolRisk::High
         }
         async fn call(&self, _args: Value, ctx: &ToolContext) -> Result<ToolOutput> {
-            let d = ctx.request_permission("paid_gen", "charge $0.05".into()).await;
+            let d = ctx
+                .request_permission("paid_gen", "charge $0.05".into())
+                .await;
             Ok(ToolOutput::from(format!("decision={d:?}")))
         }
     }
@@ -2262,7 +2264,8 @@ async fn child_backend_never_evicts_running_or_unmirrored_terminal_cells_and_kee
 // ===== Phase 1D：双层并发信号量（单会话上限 + 宿主全局预算） =====
 
 #[tokio::test]
-async fn global_delegation_budget_caps_total_concurrency_across_sessions_and_honors_per_session_cap() {
+async fn global_delegation_budget_caps_total_concurrency_across_sessions_and_honors_per_session_cap(
+) {
     let (release_tx, release_rx) = tokio::sync::watch::channel(false);
     let entered = Arc::new(AtomicBool::new(false));
     let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2388,17 +2391,29 @@ async fn queued_on_global_slot_exits_cleanly_on_cancel_and_deadline_without_leak
     let cb_a = Arc::new(ChildRunBackend::new());
     let tasks_a = Arc::new(TaskManager::new(16, None).with_backend(cb_a.clone()));
     let coord_a = Arc::new(
-        DelegationCoordinator::new("sess_a", shared_model.clone(), ToolRegistry::new(), tasks_a, cb_a)
-            .with_max_concurrent_delegations(1)
-            .with_global_delegation_slots(global_slots.clone()),
+        DelegationCoordinator::new(
+            "sess_a",
+            shared_model.clone(),
+            ToolRegistry::new(),
+            tasks_a,
+            cb_a,
+        )
+        .with_max_concurrent_delegations(1)
+        .with_global_delegation_slots(global_slots.clone()),
     );
 
     let cb_b = Arc::new(ChildRunBackend::new());
     let tasks_b = Arc::new(TaskManager::new(16, None).with_backend(cb_b.clone()));
     let coord_b = Arc::new(
-        DelegationCoordinator::new("sess_b", shared_model, ToolRegistry::new(), tasks_b.clone(), cb_b)
-            .with_max_concurrent_delegations(1)
-            .with_global_delegation_slots(global_slots.clone()),
+        DelegationCoordinator::new(
+            "sess_b",
+            shared_model,
+            ToolRegistry::new(),
+            tasks_b.clone(),
+            cb_b,
+        )
+        .with_max_concurrent_delegations(1)
+        .with_global_delegation_slots(global_slots.clone()),
     );
 
     // Session A acquires both its session slot and the sole global slot.
@@ -2641,7 +2656,12 @@ impl ModelBackend for GoalRoutedBackend {
             let guard = InFlightDrop(self.in_flight.clone());
             return Ok(Box::pin(futures::stream::unfold(guard, |g| async move {
                 std::future::pending::<()>().await;
-                Some((Ok(Delta::Text { text: String::new() }), g))
+                Some((
+                    Ok(Delta::Text {
+                        text: String::new(),
+                    }),
+                    g,
+                ))
             })));
         }
 
@@ -2685,8 +2705,10 @@ async fn batch_bounded_concurrency_and_immediate_slot_refill_with_live_task_grou
         slow_release: release_rx,
         fast_completed: fast_completed.clone(),
     });
-    let (coord, tasks, child_backend) =
-        setup_with_full(model, ToolRegistry::new(), |c| c.with_max_concurrent_delegations(2)).await;
+    let (coord, tasks, child_backend) = setup_with_full(model, ToolRegistry::new(), |c| {
+        c.with_max_concurrent_delegations(2)
+    })
+    .await;
 
     let parent = CancellationToken::new();
     let req = BatchDelegationRequest {
@@ -2707,7 +2729,11 @@ async fn batch_bounded_concurrency_and_immediate_slot_refill_with_live_task_grou
         let parent = parent.clone();
         async move {
             coord
-                .delegate_batch(req, &ctx(&parent, AutoBridge(Decision::Allow)), "run_parent")
+                .delegate_batch(
+                    req,
+                    &ctx(&parent, AutoBridge(Decision::Allow)),
+                    "run_parent",
+                )
                 .await
         }
     });
@@ -2787,8 +2813,10 @@ async fn batch_partial_failure_tolerant_by_default_preserves_order_and_siblings(
         slow_release: release_rx,
         fast_completed: Arc::new(0.into()),
     });
-    let (coord, _tasks, child_backend) =
-        setup_with_full(model, ToolRegistry::new(), |c| c.with_max_concurrent_delegations(2)).await;
+    let (coord, _tasks, child_backend) = setup_with_full(model, ToolRegistry::new(), |c| {
+        c.with_max_concurrent_delegations(2)
+    })
+    .await;
 
     let parent = CancellationToken::new();
     let out = coord
@@ -2840,8 +2868,10 @@ async fn batch_fail_fast_cancels_running_and_queued_without_cancelling_parent() 
         slow_release: release_rx,
         fast_completed: Arc::new(0.into()),
     });
-    let (coord, _tasks, _child_backend) =
-        setup_with_full(model, ToolRegistry::new(), |c| c.with_max_concurrent_delegations(2)).await;
+    let (coord, _tasks, _child_backend) = setup_with_full(model, ToolRegistry::new(), |c| {
+        c.with_max_concurrent_delegations(2)
+    })
+    .await;
 
     let parent = CancellationToken::new();
     let out = tokio::time::timeout(
@@ -2866,7 +2896,10 @@ async fn batch_fail_fast_cancels_running_and_queued_without_cancelling_parent() 
     .expect("fail_fast must not hang on [HANG] sibling")
     .unwrap();
 
-    assert!(!parent.is_cancelled(), "fail_fast must NOT cancel parent Run");
+    assert!(
+        !parent.is_cancelled(),
+        "fail_fast must NOT cancel parent Run"
+    );
     assert_eq!(out.items[0].status, TaskStatus::Failed);
     assert_eq!(out.items[1].status, TaskStatus::Cancelled);
     assert_eq!(out.items[2].status, TaskStatus::Cancelled);
@@ -2997,7 +3030,10 @@ async fn batch_validation_zero_residue_and_child_registry_strips_delegate_batch(
         .await
         .is_err());
 
-    assert!(tasks.list().await.is_empty(), "zero task records on invalid batch");
+    assert!(
+        tasks.list().await.is_empty(),
+        "zero task records on invalid batch"
+    );
     assert!(
         child_backend.task_groups(None).await.is_empty(),
         "zero task groups on invalid batch"
@@ -3031,8 +3067,10 @@ async fn delegate_batch_tool_end_to_end_formats_summary_and_keeps_full_task_resu
         slow_release: release_rx,
         fast_completed: Arc::new(0.into()),
     });
-    let (coord, tasks, _child_backend) =
-        setup_with_full(model, ToolRegistry::new(), |c| c.with_max_concurrent_delegations(2)).await;
+    let (coord, tasks, _child_backend) = setup_with_full(model, ToolRegistry::new(), |c| {
+        c.with_max_concurrent_delegations(2)
+    })
+    .await;
     let tool = DelegateBatchTool::new(coord);
 
     let parent = CancellationToken::new();
@@ -3118,8 +3156,10 @@ async fn batch_dependency_fan_in_scenario_b_injects_upstream_evidence_and_preser
     let model: Arc<dyn ModelBackend> = Arc::new(RecordingDependencyBackend {
         seen_goals: Arc::clone(&seen_goals),
     });
-    let (coord, tasks, child_backend) =
-        setup_with_full(model, ToolRegistry::new(), |c| c.with_max_concurrent_delegations(3)).await;
+    let (coord, tasks, child_backend) = setup_with_full(model, ToolRegistry::new(), |c| {
+        c.with_max_concurrent_delegations(3)
+    })
+    .await;
 
     let parent = CancellationToken::new();
     let out = coord
@@ -3202,7 +3242,11 @@ async fn batch_dependency_fan_in_scenario_b_injects_upstream_evidence_and_preser
     assert_eq!(snap.items[3].id, "plan");
     assert_eq!(
         snap.items[3].depends_on,
-        vec!["runtime".to_string(), "memory".to_string(), "storage".to_string()]
+        vec![
+            "runtime".to_string(),
+            "memory".to_string(),
+            "storage".to_string()
+        ]
     );
     assert_eq!(coord.available_delegation_slots(), 3, "zero slot leak");
 }
@@ -3215,8 +3259,10 @@ async fn batch_dependency_sequential_chain_passes_results_step_by_step() {
     let model: Arc<dyn ModelBackend> = Arc::new(RecordingDependencyBackend {
         seen_goals: Arc::clone(&seen_goals),
     });
-    let (coord, _tasks, _child_backend) =
-        setup_with_full(model, ToolRegistry::new(), |c| c.with_max_concurrent_delegations(3)).await;
+    let (coord, _tasks, _child_backend) = setup_with_full(model, ToolRegistry::new(), |c| {
+        c.with_max_concurrent_delegations(3)
+    })
+    .await;
 
     let parent = CancellationToken::new();
     let out = coord
@@ -3271,8 +3317,10 @@ async fn batch_dependency_upstream_failure_skips_downstream_by_default_and_casca
     let model: Arc<dyn ModelBackend> = Arc::new(RecordingDependencyBackend {
         seen_goals: Arc::clone(&seen_goals),
     });
-    let (coord, tasks, _child_backend) =
-        setup_with_full(model, ToolRegistry::new(), |c| c.with_max_concurrent_delegations(2)).await;
+    let (coord, tasks, _child_backend) = setup_with_full(model, ToolRegistry::new(), |c| {
+        c.with_max_concurrent_delegations(2)
+    })
+    .await;
 
     let parent = CancellationToken::new();
     let out = coord
@@ -3326,11 +3374,18 @@ async fn batch_dependency_upstream_failure_skips_downstream_by_default_and_casca
     assert_eq!(out.items[0].status, TaskStatus::Completed);
     assert_eq!(out.items[1].status, TaskStatus::Failed);
     assert_eq!(out.items[2].status, TaskStatus::Cancelled);
-    assert!(out.items[2].task_id.is_none(), "skipped downstream must not spawn a child Run");
-    assert!(out.items[2].summary.contains("skipped: upstream dependency 'bad_root'"));
+    assert!(
+        out.items[2].task_id.is_none(),
+        "skipped downstream must not spawn a child Run"
+    );
+    assert!(out.items[2]
+        .summary
+        .contains("skipped: upstream dependency 'bad_root'"));
     assert_eq!(out.items[3].status, TaskStatus::Cancelled);
     assert!(out.items[3].task_id.is_none());
-    assert!(out.items[3].summary.contains("skipped: upstream dependency 'downstream_1'"));
+    assert!(out.items[3]
+        .summary
+        .contains("skipped: upstream dependency 'downstream_1'"));
 
     // Only the two root tasks actually spawned child Runs.
     assert_eq!(tasks.list().await.len(), 2);
@@ -3346,8 +3401,10 @@ async fn batch_dependency_allow_partial_deps_runs_synthesis_with_failure_notice(
     let model: Arc<dyn ModelBackend> = Arc::new(RecordingDependencyBackend {
         seen_goals: Arc::clone(&seen_goals),
     });
-    let (coord, tasks, _child_backend) =
-        setup_with_full(model, ToolRegistry::new(), |c| c.with_max_concurrent_delegations(2)).await;
+    let (coord, tasks, _child_backend) = setup_with_full(model, ToolRegistry::new(), |c| {
+        c.with_max_concurrent_delegations(2)
+    })
+    .await;
 
     let parent = CancellationToken::new();
     let out = coord
@@ -3401,7 +3458,8 @@ async fn batch_dependency_allow_partial_deps_runs_synthesis_with_failure_notice(
 }
 
 #[tokio::test]
-async fn batch_dependency_validation_rejects_cycles_unknown_self_and_duplicates_with_zero_residue() {
+async fn batch_dependency_validation_rejects_cycles_unknown_self_and_duplicates_with_zero_residue()
+{
     use crate::subagent::{BatchDelegationItem, BatchDelegationRequest};
 
     let (coord, tasks, child_backend) = setup_with_full(
@@ -3485,7 +3543,10 @@ async fn batch_dependency_validation_rejects_cycles_unknown_self_and_duplicates_
         )
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("cannot depend on itself"), "got: {err}");
+    assert!(
+        err.to_string().contains("cannot depend on itself"),
+        "got: {err}"
+    );
 
     // 4) Cycle (a -> b -> c -> a).
     let err = coord
@@ -3525,7 +3586,10 @@ async fn batch_dependency_validation_rejects_cycles_unknown_self_and_duplicates_
         .unwrap_err();
     assert!(err.to_string().contains("dependency cycle"), "got: {err}");
 
-    assert!(tasks.list().await.is_empty(), "zero task records on invalid graph");
+    assert!(
+        tasks.list().await.is_empty(),
+        "zero task records on invalid graph"
+    );
     assert!(
         child_backend.task_groups(None).await.is_empty(),
         "zero task groups on invalid graph"
@@ -3542,7 +3606,8 @@ async fn batch_dependency_upstream_injection_strictly_respects_goal_max_bytes() 
     });
     // Tight goal cap (512 bytes) while upstream produces 3000 bytes of CJK.
     let (coord, _tasks, _child_backend) = setup_with_full(model, ToolRegistry::new(), |c| {
-        c.with_max_concurrent_delegations(2).with_goal_max_bytes(512)
+        c.with_max_concurrent_delegations(2)
+            .with_goal_max_bytes(512)
     })
     .await;
 
@@ -3596,8 +3661,10 @@ async fn delegate_batch_tool_end_to_end_supports_depends_on_and_allow_partial_de
     let model: Arc<dyn ModelBackend> = Arc::new(RecordingDependencyBackend {
         seen_goals: Arc::clone(&seen_goals),
     });
-    let (coord, tasks, _child_backend) =
-        setup_with_full(model, ToolRegistry::new(), |c| c.with_max_concurrent_delegations(3)).await;
+    let (coord, tasks, _child_backend) = setup_with_full(model, ToolRegistry::new(), |c| {
+        c.with_max_concurrent_delegations(3)
+    })
+    .await;
     let tool = DelegateBatchTool::new(coord);
 
     let parent = CancellationToken::new();
@@ -3626,7 +3693,11 @@ async fn delegate_batch_tool_end_to_end_supports_depends_on_and_allow_partial_de
         .await
         .unwrap();
 
-    assert!(output.content.contains("3/3 completed"), "got: {}", output.content);
+    assert!(
+        output.content.contains("3/3 completed"),
+        "got: {}",
+        output.content
+    );
     assert!(output.content.contains("[id=a]"));
     assert!(output.content.contains("[id=b]"));
     assert!(output.content.contains("[id=merge]"));
@@ -3653,8 +3724,10 @@ async fn dynamic_exploration_scenario_c_background_wait_any_cancel_and_followup(
         slow_release: release_rx,
         fast_completed: Arc::new(0.into()),
     });
-    let (coord, tasks, _child_backend) =
-        setup_with_full(model, ToolRegistry::new(), |c| c.with_max_concurrent_delegations(2)).await;
+    let (coord, tasks, _child_backend) = setup_with_full(model, ToolRegistry::new(), |c| {
+        c.with_max_concurrent_delegations(2)
+    })
+    .await;
 
     let reg = astra_tools::task_tools::register(
         ToolRegistry::new().register(DelegateTaskTool::new(Arc::clone(&coord))),
@@ -3718,7 +3791,11 @@ async fn dynamic_exploration_scenario_c_background_wait_any_cancel_and_followup(
     .await
     .expect("task_wait(any) must wake immediately on fast probe")
     .unwrap();
-    assert!(wait_out.content.contains("1 terminal, 1 still running"), "got: {}", wait_out.content);
+    assert!(
+        wait_out.content.contains("1 terminal, 1 still running"),
+        "got: {}",
+        wait_out.content
+    );
     assert!(wait_out.content.contains("完成:方向 B：命中核心线索"));
     assert!(wait_out.content.contains(&id_a));
 
@@ -3768,8 +3845,10 @@ async fn background_queued_child_cancelled_via_task_cancel_leaves_zero_slot_leak
         slow_release: release_rx,
         fast_completed: Arc::new(0.into()),
     });
-    let (coord, tasks, _child_backend) =
-        setup_with_full(model, ToolRegistry::new(), |c| c.with_max_concurrent_delegations(1)).await;
+    let (coord, tasks, _child_backend) = setup_with_full(model, ToolRegistry::new(), |c| {
+        c.with_max_concurrent_delegations(1)
+    })
+    .await;
 
     let parent = CancellationToken::new();
     let call_ctx = ctx(&parent, AutoBridge(Decision::Allow));
@@ -3786,7 +3865,10 @@ async fn background_queued_child_cancelled_via_task_cancel_leaves_zero_slot_leak
         .delegate_async(request("queued_child"), &call_ctx, "run_q")
         .await
         .unwrap();
-    assert_eq!(tasks.status(&h2.task_id).await.unwrap(), TaskStatus::Running);
+    assert_eq!(
+        tasks.status(&h2.task_id).await.unwrap(),
+        TaskStatus::Running
+    );
 
     // Cancel the queued child before it ever acquires a slot.
     tasks.cancel(&h2.task_id).await.unwrap();
@@ -3909,4 +3991,3 @@ async fn parent_run_normal_completion_cancels_lingering_background_children_with
     assert_eq!(coord.available_delegation_slots(), 2);
     assert_eq!(coord.available_global_delegation_slots(), Some(2));
 }
-
